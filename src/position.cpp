@@ -1349,29 +1349,9 @@ SkyChaseMap Position::sky_chased(Color c) {
             if (attackerType == type_of(piece_on(to)))
             {
                 sideToMove = ~sideToMove;
-                bool isChase = (attackerType == KNIGHT && ((between_bb(from, to) ^ to) & pieces()))
-                            || !chase_legal(Move(to, from), checkThem);
-                // 有根同类子捉无根同类子（如棋例6有根炮捉无根炮）：对方反吃后我方能吃回，仍算捉。
-                if (!isChase)
-                {
-                    Bitboard backRecap =
-                      attackers_to(from, (pieces() ^ to) | from) & pieces(~sideToMove);
-                    if (backRecap)
-                    {
-                        const auto [captured, id] = do_move(Move(to, from));
-                        while (backRecap)
-                        {
-                            Square sq = pop_lsb(backRecap);
-                            if (chase_legal(Move(sq, from), checkUs))
-                            {
-                                isChase = true;
-                                break;
-                            }
-                        }
-                        undo_move(Move(to, from), captured, id);
-                    }
-                }
-                if (isChase)
+                // 天天象棋棋规【三】2：捉同类子不算捉，但一方受牵制不能吃子（或马被绊脚）时，算捉。
+                if ((attackerType == KNIGHT && ((between_bb(from, to) ^ to) & pieces()))
+                    || !chase_legal(Move(to, from), checkThem))
                     chase.add(idBoard[to], attackerId);
                 sideToMove = ~sideToMove;
             }
