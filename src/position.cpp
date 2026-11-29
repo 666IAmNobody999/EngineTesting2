@@ -1652,6 +1652,7 @@ int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
             bool       kill     = (n & 1) == killParity && !r.check && scratch.has_mate_threat(-1, 1);
             if (kill && !kingMove)
                 kill = !scratch.mate_threat_without(cur->move.to_sq(), 1);
+            const u16 kingBit = u16(1u << scratch.idBoard[scratch.king_square(scratch.sideToMove)]);
 
             SkyChaseMap after = scratch.sky_chased(mover);
             scratch.undo_move(cur->move, NO_PIECE, 0);
@@ -1662,7 +1663,11 @@ int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
             r.chasers          = exact.chasers();
             r.kill             = kill && !r.victims && !(kingMove && scratch.has_mate_threat(0, 1));
             if (r.kill)
-                r.chasers = moverId;  // the killing piece
+            {
+                // 杀与捉同级: a kill is a chase of the opponent's king by the killing piece.
+                r.victims = kingBit;
+                r.chasers = moverId;
+            }
         }
         out[n++] = r;
     }
@@ -1682,9 +1687,8 @@ namespace {
 //   吃子后清空所有将和捉次数，当前次数为零（连将：将军方自己吃子后重新计算，对方吃子
 //   应将不清空）。
 // QiZheRule（棋者象棋，实测与天天象棋相同）另计「杀」（一步杀；将军优先于捉，捉优先于
-//   杀）：单子长杀、多子长杀、一捉一杀、一将一杀交替，都可以杀 7 次，第 8 次杀强制变招
-//   （杀的次数只在吃子或闲着时清空；应将产生的杀保留但不增加）。杀会清空捉次数和连将，
-//   不计入一将一捉的交替。
+//   杀）：杀与捉同级，视为捉对方将（帅）；单子／多子长杀、一捉一杀、一将一杀交替循环，
+//   均最多允许 6 次，第 7 次判变招（一将一捉维持单子 12 回合、一子以上 18 回合）。
 // 连将上限: one piece checking on two consecutive own moves -> 6; otherwise (the
 // checking piece changes every move) two pieces -> 12, three or more -> 18.
 // Both sides keep up a streak (连将 or 长捉), the mover with runA moves so far (limit
@@ -1713,9 +1717,9 @@ inline int sky_check_limit(u16 ids) {
 struct SkyCounters {
     u8   chaseCnt[16] = {};
     u8   pieceCheckCnt[16] = {};
-    int  checkRun = 0, killCnt = 0, alt = 0;
+    int  checkRun = 0, alt = 0;
     u16  altIds = 0, checkIds = 0;
-    bool altCheck = false, altChase = false;
+    bool altCheck = false, altChase = false, altKill = false;
 
     void reset_all() { *this = SkyCounters{}; }
     void clear_checks() {
@@ -1751,18 +1755,6 @@ struct SkyCounters {
             altIds |= r.checkers | r.altCheckers;
             altCheck = true;
         }
-        else if (r.kill)
-        {
-            clear_checks();
-            std::memset(chaseCnt, 0, sizeof(chaseCnt));
-            alt      = 0;
-            altCheck = false;
-            altChase = false;
-            altIds   = 0;
-            if (!r.evasion)
-                exceeded |= ++killCnt > 7;
-            return exceeded;
-        }
         else if (r.victims)
         {
             clear_checks();
@@ -1780,7 +1772,8 @@ struct SkyCounters {
             if (!r.evasion)
                 ++alt;
             altIds |= r.chasers;
-            altChase = true;
+            // 杀与捉同级 (QiZheRule): a kill is a chase of the king.
+            (r.kill ? altKill : altChase) = true;
         }
         else
         {
@@ -1788,8 +1781,9 @@ struct SkyCounters {
             return false;
         }
 
-        if (altCheck && altChase
-            && alt > ((altIds & u16(altIds - 1)) ? 18 : 12))
+        // 一将一捉 (12 / 18), QiZheRule 一将一杀 / 一捉一杀 (6, 7th move forbidden).
+        if (int(altCheck) + int(altChase) + int(altKill) >= 2
+            && alt > (altKill ? 6 : (altIds & u16(altIds - 1)) ? 18 : 12))
             exceeded = true;
         return exceeded;
     }
@@ -1882,7 +1876,7 @@ void Position::publish_sky_history() {
 
 
 // In search: whether the move just made makes the mover exceed one of its 天天象棋
-// counters (长捉 6, 一将一捉 12 / 18, QiZheRule 长杀 7; 连将 is skyCheckRun). The
+// counters (长捉 6, 一将一捉 12 / 18, QiZheRule 长杀 6 like 长捉; 连将 is skyCheckRun). The
 // counters are only replayed when the mover has made at least 7 consecutive moves
 // that may be offensive (skyMaybeRun, a cheap superset), so the normal search path
 // costs a few instructions.
@@ -1994,7 +1988,7 @@ bool Position::sky_chase_verify(int run) {
         r.kill        = !r.check && p->skyCheckers != 0;
         r.checkers    = r.check ? p->skyCheckers : 0;
         r.altCheckers = r.check ? p->skyAltCheckers : 0;
-        r.victims     = r.check ? p->skyChasers : (r.kill ? 0 : p->skyVictims);
+        r.victims     = r.check ? p->skyChasers : p->skyVictims;
         r.chasers     = r.check ? 0 : p->skyChasers;
         exceeded      = c.step(r);
     }
@@ -2202,9 +2196,8 @@ void Position::set_sky_info(int d) {
 //      chases meet (a side chases a piece the other side chases with) the side
 //      that started first changes; independent chases are a draw (天天象棋 /
 //      棋者象棋：6 回合，双方连续长捉，判和).
-// QiZheRule (棋者象棋) uses it with 杀 (一步杀) stored as a chase of the king; a side
-// whose whole cycle is offensive with at least one kill (长杀、一将一杀、一捉一杀) is
-// judged first, see below.
+// QiZheRule (棋者象棋) uses it with 杀 (一步杀) stored as a chase of the king, on the
+// same level as 捉 (长杀、一将一杀、一捉一杀 are judged like 长捉、一将一捉).
 // Pure perpetual check is handled by rule_judge() before this function is called:
 // on one side "一方长将，一方长捉，长将方禁招", on both sides a draw (双方连续长将，判和).
 Value Position::detect_sky_cycle(int d, int ply) {
@@ -2361,48 +2354,9 @@ Value Position::detect_sky_cycle(int d, int ply) {
         return oldest;
     };
 
-    // QiZheRule 杀: 长杀、一捉一杀、一将一杀 may kill 7 times (the 8th kill must
-    // change), which outlasts 长捉 (6 chases) and 一将一捉 (12 / 18 moves):
-    //   杀 vs 长捉 / 一将一捉: the chasing side changes; 杀 vs anything else (idle,
-    //   split chases, ...): the killing side changes; 杀 vs 杀: the side that reaches
-    //   its 8th kill first (counting the kills before the cycle) changes.
-    // 长将 vs 杀 is judged by rule_judge() (长将方负).
-    if (anyKill[0] || anyKill[1])
-    {
-        const bool killFam[2] = {allOffend[0] && anyKill[0], allOffend[1] && anyKill[1]};
-        auto       counted    = [](const StateInfo* x) {
-            return !x->checkersBB && x->skyCheckers && !x->previous->checkersBB;
-        };
-        if (killFam[0] && killFam[1])
-        {
-            load_ext();
-            int when[2];
-            for (int side = 0; side < 2; ++side)
-            {
-                int kills = 0;
-                for (int i = side; i < total && sky_cached(all[i]) && offends(all[i]); i += 2)
-                    kills += counted(all[i]);
-                int need = 8 - kills, t = 0;
-                for (int rep = 0; need > 0 && rep < 9; ++rep)
-                    for (int i = d - 2 + side; i >= 0 && need > 0; i -= 2)
-                    {
-                        ++t;
-                        need -= counted(q[i]);
-                    }
-                when[side] = need > 0 ? INT_MAX : side ? 2 * t - 1 : 2 * t;
-            }
-            if (when[0] == when[1])
-                return VALUE_DRAW;
-            return loss_for(when[0] < when[1] ? AColor : BColor);
-        }
-        if (killFam[0] != killFam[1])
-        {
-            const int  y      = killFam[0] ? 1 : 0;
-            const bool chaseY = !anyCheck[y] && !anyKill[y] && common[y];
-            const bool mixY   = allOffend[y] && anyCheck[y] && anyChase[y];
-            return loss_for((chaseY || mixY) == bool(y) ? BColor : AColor);
-        }
-    }
+    // QiZheRule 杀 is on the same level as 捉: a kill is a chase of the king, so 长杀 is
+    // judged like 长捉, 一将一杀 like 一将一捉 and 一捉一杀 like the other check/chase
+    // alternations, by the rules below.
 
     // 1. Check/chase alternation (一将一捉) on one side.
     if (mixedA != mixedB)
@@ -2428,13 +2382,22 @@ Value Position::detect_sky_cycle(int d, int ply) {
             const int chaseOldest = streak_oldest(chaser, chasing);
             const int mixedOldest = streak_oldest(mixed, offends);
 
-            // The alternation starts with its first pure check (一捉一杀: its first kill).
-            const bool killStart  = !anyCheck[mixed];
-            int        firstCheck = -1;
-            u16        ids        = 0;
+            // QiZheRule 一将一杀 / 一捉一杀 (limit 6) vs 长捉 / 长杀 (limit 6):
+            // whoever started their streak first reaches the 7th move first and changes.
+            if (anyKill[mixed])
+            {
+                if (capped && chaseOldest >= total - 2 && mixedOldest >= total - 2)
+                    return VALUE_DRAW;
+                return loss_for(chaseOldest > mixedOldest ? (chaser ? BColor : AColor)
+                                                          : (mixed ? BColor : AColor));
+            }
+
+            // The alternation starts with its first pure check.
+            int firstCheck = -1;
+            u16 ids        = 0;
             for (int i = mixed; i <= mixedOldest; i += 2)
             {
-                if (killStart ? !checked(all[i]) && all[i]->skyCheckers : pure_check(all[i]))
+                if (pure_check(all[i]))
                     firstCheck = i;
                 ids |= checked(all[i]) ? (all[i]->skyCheckers | all[i]->skyAltCheckers)
                                        : all[i]->skyChasers;
@@ -2484,7 +2447,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
             }
             for (int i = side; i < d; i += 2)
                 cycleCnt[side] += alt_counts(q[i]);
-            limit[side] = (ids & u16(ids - 1)) ? 18 : 12;
+            limit[side] = anyKill[side] ? 6 : (ids & u16(ids - 1)) ? 18 : 12;
         }
         if (extra[0] == extra[1] && cycleCnt[0] == cycleCnt[1] && limit[0] == limit[1])
             return VALUE_DRAW;
