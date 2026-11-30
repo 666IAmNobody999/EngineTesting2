@@ -2617,13 +2617,11 @@ Value Position::detect_chases(int d, int ply) {
                                                    : VALUE_DRAW;
     }
 
-    // Asian/Chinese/Sky/Yitian use the 2-fold chase classifier. ChineseRule and
-    // SkyRule share the "all pieces simultaneously" semantics. The chase diff is
+    // Asian/Chinese/Sky/Yitian use the 2-fold chase classifier. The chase diff is
     // computed with ChaseMap (victim, attacker) pairs so that a victim chased by
     // a different attacker is not confused with a continued chase by the original
-    // attacker (the "带根长捉" fix shared by all three rules). The accumulated
-    // victim mask is then consumed by each rule's own scoring below.
-    const bool chineseLike = RuleConfig::chinese_like();
+    // attacker (the "带根长捉" fix shared across rules). The accumulated victim
+    // mask is then consumed by each rule's own scoring below.
     const bool chineseRule = RuleConfig::repetitionRule == RR::CHINESE;
 
     // ChineseRule: 中国象棋协会《象棋竞赛规则》2020 版第 25~26 条的裁决框架，
@@ -2635,13 +2633,12 @@ Value Position::detect_chases(int d, int ply) {
     //   25.4   双方均禁止 → 26.9。因为天天规则下成立的捉只有捉车、捉无根(假根)子，
     //          26.9.1 列举的"重"禁着覆盖所有可能的禁着，双方对等 → 26.9.4 和。
     //   26.1.2 走动帅应将而产生的捉、杀按闲处理。
-    //   天天【一】1：一子或多子连续分捉多子不算捉 —— 本方所有捉着必须有共同的被捉子
-    //          （victim id 交集非空），否则该方按闲处理。
+    //   26.9.1 分捉多子（如一捉车一捉无根子、连捉不同无根子）在中规中同样属于禁止着法，
+    //          故只要本着有新产生的捉（freshVictims 非空）即计为捉，不要求交集为同一子。
     if (chineseRule)
     {
         bool hasIdle[COLOR_NB]   = {false, false};
-        bool checkKill[COLOR_NB] = {false, false};    // a check or kill in the cycle
-        u16  victims[COLOR_NB]   = {0xFFFF, 0xFFFF};  // 本方捉着的共同被捉子
+        bool checkKill[COLOR_NB] = {false, false};  // a check or kill in the cycle
 
         for (int i = 0; i < d; ++i)
         {
@@ -2693,9 +2690,8 @@ Value Position::detect_chases(int d, int ply) {
                 if (fresh.victims[v])
                     freshVictims |= u16(1) << v;
 
-            victims[mover] &= freshVictims;
-            if (!victims[mover])
-                hasIdle[mover] = true;  // 闲着，或分捉多子（不算捉）
+            if (!freshVictims)
+                hasIdle[mover] = true;  // 闲着
         }
 
         const bool forbUs = !hasIdle[us], forbThem = !hasIdle[them];
@@ -2727,11 +2723,9 @@ Value Position::detect_chases(int d, int ply) {
             undo_move(st->move, st->capturedPiece);
             st = st->previous;
         }
-        else if (st->checkersBB
-                 || (chineseRule && RuleConfig::mateThreatDepth > 0 && has_mate_threat()))
+        else if (st->checkersBB)
         {
-            // In Chinese-like rules, check/mate-threat is treated as chasing all pieces.
-            chase[mover] &= chineseLike ? 0xFFFF : 0;
+            chase[mover] = 0;
             rooks[mover] = 0;
             undo_move(st->move, st->capturedPiece);
             st = st->previous;
@@ -2741,8 +2735,9 @@ Value Position::detect_chases(int d, int ply) {
             ChaseMap oldChase = chased(mover);
             u16      flag     = 0;
 
-            // Asian-style special case: a rook pinned by a knight may itself be the chased piece.
-            if (!chineseLike && rooks[~sideToMove]
+            // Asian-style special case (棋例 19): a rook pinned by a knight may itself
+            // be the chased piece.
+            if (rooks[~sideToMove]
                 && (blockers_for_king(sideToMove) & pieces(sideToMove, ROOK)))
             {
                 Bitboard knights = pinners(~sideToMove) & pieces(KNIGHT);
@@ -2763,32 +2758,21 @@ Value Position::detect_chases(int d, int ply) {
             // operator& is an in-place set difference; the (void) cast keeps the side effect
             // (chases becomes oldChase - newChase) and discards the returned reference.
             ChaseMap chases = oldChase;
-            (void)(chases & newChase[sideToMove]);
-            u16      chasesU16    = u16(chases);  // collapse to victim mask for accumulation
+            (void) (chases & newChase[sideToMove]);
             newChase[sideToMove] = chased(sideToMove);
 
-            if (chineseLike)
-            {
-                // Chinese-like rules recompute the diff against the updated newChase.
-                chases = oldChase;
-                (void)(chases & newChase[sideToMove]);
-                chasesU16 = u16(chases);
-            }
-            else
-            {
-                // AsianRule / YiTianRule: a chase pair must also be created by this move
-                // (absent before it), not only end on the opponent's reply.
-                // 弈天规则 13：走子前不存在“捉”的状态，而走子后才造成“捉”的状态；
-                // 亚象联“长捉”：甲方连走捉着而乙方被捉之子每着逃避。
-                // An attack the opponent walked into (献着) is therefore not a chase.
-                (void)(chases & newChase[sideToMove]);
-                chasesU16 = u16(chases);
-                if (i == d - 2)
-                    chasesU16 &= ~u16(newChase[sideToMove]);
-            }
+            // AsianRule / YiTianRule: a chase pair must also be created by this move
+            // (absent before it), not only end on the opponent's reply.
+            // 弈天规则 13：走子前不存在“捉”的状态，而走子后才造成“捉”的状态；
+            // 亚象联“长捉”：甲方连走捉着而乙方被捉之子每着逃避。
+            // An attack the opponent walked into (献着) is therefore not a chase.
+            (void) (chases & newChase[sideToMove]);
+            u16 chasesU16 = u16(chases);
+            if (i == d - 2)
+                chasesU16 &= ~u16(newChase[sideToMove]);
 
             rooks[sideToMove] &= chasesU16 & flag;
-            chase[sideToMove] &= chineseLike && chasesU16 ? 0xFFFF : chasesU16;
+            chase[sideToMove] &= chasesU16;
         }
     }
 
