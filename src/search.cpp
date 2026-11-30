@@ -465,7 +465,8 @@ bool Search::Worker::iterative_deepening() {
             searchAgainCounter++;
 
         // MultiPV loop: we perform a full root search for each PV line
-        usize lineNo = 0;
+        bool  abortedFailHighSac = false;
+        usize lineNo             = 0;
         for (; lineNo < lines; ++lineNo)
         {
             // On ponderhit, skip any remaining extra lines that exceed the normal algorithm.
@@ -562,9 +563,20 @@ bool Search::Worker::iterative_deepening() {
 
                 // If search has been stopped, we break immediately. Sorting is
                 // safe because RootMoves is still valid, although it refers to
-                // the previous iteration.
+                // the previous iteration. If the search was cut off mid-research
+                // after a fail-high on a new heavy material-losing move (e.g. rook
+                // taking a defended piece, SEE < -300), flag it to roll back to
+                // the last fully verified best move unless that move was losing.
                 if (threads.stop)
+                {
+                    if (!pvIdx && (failedHighCnt > 0 || rootMoves[0].inexactLower)
+                        && !lastBestMovePV.empty() && !rootMoves[0].pv.empty()
+                        && rootMoves[0].pv[0] != lastBestMovePV[0]
+                        && !is_loss(lastBestMoveScore)
+                        && !rootPos.see_ge(rootMoves[0].pv[0], -300))
+                        abortedFailHighSac = true;
                     break;
+                }
 
                 // When failing high/low give some update before a re-search. To avoid
                 // excessive output that could hang GUIs like Fritz 19, only start
@@ -711,10 +723,12 @@ bool Search::Worker::iterative_deepening() {
 
         // An exact mated-in/TB-loss score from an aborted search cannot be
         // trusted: the loss could be delayed or refuted upon exploring the
-        // remaining root-moves. Thus here we roll back to the score from the
-        // previous iteration. We do the same if a search has failed to recover
-        // a mate score that was found in a previous iteration.
-        if (abortedLossSearch || (rootMoves[0].score != -VALUE_INFINITE && forgottenMate))
+        // remaining root-moves. Likewise, an unverified fail-high on a heavy
+        // material-losing move cut off by stop rolls back to the last fully
+        // verified iteration. We also roll back if a search has failed to
+        // recover a mate score that was found in a previous iteration.
+        if (abortedLossSearch || abortedFailHighSac
+            || (rootMoves[0].score != -VALUE_INFINITE && forgottenMate))
         {
             // Bring the last best move to the front for best thread selection
             if (!lastBestMovePV.empty())
