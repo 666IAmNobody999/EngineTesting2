@@ -345,25 +345,34 @@ bool Search::Worker::iterative_deepening() {
     // Improved MultiPV 2 / 3: depth-capped, unprinted extra lines next to the main
     // line, searched by the main thread only (helper threads keep full speed).
     // SearchAlgorithm::ORIGINAL disables extra lines (pure PV1, used in engine matches).
-    const SearchAlgorithm algo    = limits.algo;
-    const bool            altLine = algo != SearchAlgorithm::ORIGINAL && multiPV == 1
-                      && !skill.enabled() && rootMoves.size() > 1 && is_mainthread();
-    const usize altLines = !altLine ? 0
-                         : std::min(algo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
-                                    rootMoves.size());
+    // While pondering, limits.ponderAlgo is used; on ponderhit it immediately narrows
+    // to limits.algo for normal thinking.
+    const bool canAlt =
+      multiPV == 1 && !skill.enabled() && rootMoves.size() > 1 && is_mainthread();
+    const bool altRotate = true;
+    auto       algo_name = [](bool useAlt, SearchAlgorithm a) {
+        return !useAlt                                  ? "Original"
+             : a == SearchAlgorithm::IMPROVED_MULTIPV3 ? "ImprovedMultiPV3"
+                                                       : "ImprovedMultiPV2";
+    };
+
+    const bool      initPonder = mainThread && mainThread->ponder;
+    SearchAlgorithm curAlgo    = initPonder ? limits.ponderAlgo : limits.algo;
+    bool            altLine    = canAlt && curAlgo != SearchAlgorithm::ORIGINAL;
+    usize           altLines   = !altLine
+                                 ? 0
+                                 : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
+                                            rootMoves.size());
     // Depth cap of the extra lines; beyond it they rotate over the root moves.
-    const Depth altCap    = algo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
-                                                                       : Improved::AltMaxDepthV2;
-    const bool  altRotate = true;
+    Depth altCap = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
+                                                                 : Improved::AltMaxDepthV2;
 
     // Tell the GUI which search is actually used for this go (not in bench).
     if (is_mainthread() && !limits.forceImproved && !limits.killerCheck)
-        sync_cout << "info string Search Algorithm: "
-                  << (!altLine                                      ? "Original"
-                      : algo == SearchAlgorithm::IMPROVED_MULTIPV3 ? "ImprovedMultiPV3"
-                                                                    : "ImprovedMultiPV2")
-                  << ((altLine || algo == SearchAlgorithm::ORIGINAL) && limits.algoReason
-                        ? std::string(" (Auto: ") + limits.algoReason + ")"
+        sync_cout << "info string Search Algorithm: " << algo_name(altLine, curAlgo)
+                  << ((altLine || curAlgo == SearchAlgorithm::ORIGINAL) && limits.algoReason
+                        ? std::string(" (Auto: ") + limits.algoReason
+                            + (initPonder ? ", Ponder)" : ")")
                         : std::string())
                   << sync_endl;
     for (usize k = 0; k < Improved::MaxLines; ++k)
@@ -413,6 +422,22 @@ bool Search::Worker::iterative_deepening() {
         if (mainThread)
             uciPvSent = false;
 
+        // If ponderhit occurred, immediately narrow to the normal-thinking algorithm.
+        if (canAlt && curAlgo != limits.algo && !mainThread->ponder)
+        {
+            curAlgo  = limits.algo;
+            altLine  = curAlgo != SearchAlgorithm::ORIGINAL;
+            altLines = !altLine
+                         ? 0
+                         : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
+                                    rootMoves.size());
+            altCap   = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
+                                                                     : Improved::AltMaxDepthV2;
+            if (!limits.forceImproved && !limits.killerCheck)
+                sync_cout << "info string Search Algorithm: " << algo_name(altLine, curAlgo)
+                          << " (Auto: Ponderhit)" << sync_endl;
+        }
+
         // Lines searched in this iteration. Improved MultiPV 2 / 3 add one / two
         // extra lines whose depth is capped at altCap.
         const usize lines = altLine ? altLines : multiPV;
@@ -443,6 +468,17 @@ bool Search::Worker::iterative_deepening() {
         usize lineNo = 0;
         for (; lineNo < lines; ++lineNo)
         {
+            // On ponderhit, skip any remaining extra lines that exceed the normal algorithm.
+            if (lineNo > 0 && canAlt && curAlgo != limits.algo && !mainThread->ponder)
+            {
+                const usize normalLines =
+                  limits.algo == SearchAlgorithm::ORIGINAL          ? 1
+                  : limits.algo == SearchAlgorithm::IMPROVED_MULTIPV3 ? 3
+                                                                      : 2;
+                if (lineNo >= normalLines)
+                    break;
+            }
+
             pvIdx = lineNo;
 
             // Beyond the depth cap an extra line searches a single root move at the

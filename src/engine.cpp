@@ -785,6 +785,7 @@ void Engine::killer_check_run(Search::LimitsType limits) {
         Search::LimitsType pl;
         pl.startTime   = now();
         pl.algo        = Search::SearchAlgorithm::IMPROVED_MULTIPV2;
+        pl.ponderAlgo  = Search::SearchAlgorithm::IMPROVED_MULTIPV2;
         pl.algoReason  = nullptr;
         pl.killerCheck = true;
         const TimePoint own = ownLeft();
@@ -864,6 +865,7 @@ void Engine::choose_search_algorithm(Search::LimitsType& limits) {
     if (limits.forceImproved)  // bench: always ImprovedMultiPV3, the signature stays fixed
     {
         limits.algo       = SearchAlgorithm::IMPROVED_MULTIPV3;
+        limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV3;
         limits.algoReason = nullptr;
         sixtyFastGame     = false;
         RuleConfig::skySearchChase = false;  // as for go depth / nodes
@@ -875,47 +877,91 @@ void Engine::choose_search_algorithm(Search::LimitsType& limits) {
         new_game_state();
     gameLastPly = ply;
 
-    const Color us = pos.side_to_move();
-    gameBaseTime   = std::max(gameBaseTime, limits.time[us]);
-    gamePonder     = gamePonder || limits.ponderMode;
+    const Color     us        = pos.side_to_move();
+    const bool      fixedMove = limits.movetime > 0 || (limits.movestogo == 1 && limits.time[us] > 0);
+    const TimePoint fixedTime = limits.movetime > 0 ? limits.movetime : limits.time[us];
+    if (!fixedMove)
+        gameBaseTime = std::max(gameBaseTime, limits.time[us]);
+    gamePonder = gamePonder || limits.ponderMode;
 
-    constexpr TimePoint BlitzMaxBase = 5 * 60 * 1000;
-    constexpr TimePoint BlitzMaxInc  = 1000;
+    constexpr TimePoint ShortGameMax = 5 * 60 * 1000;
+    constexpr TimePoint FixedFastMax = 5 * 1000;
     constexpr TimePoint FastMoveTime = 1000;
 
     const bool analysis = limits.infinite
                        || (!limits.use_time_management() && !limits.movetime && !limits.depth
                            && !limits.nodes && !limits.mate);
-    const bool blitz = limits.use_time_management() && limits.time[us] > 0 && !limits.movestogo
-                    && limits.inc[us] <= BlitzMaxInc
-                    && gameBaseTime <= BlitzMaxBase + limits.inc[us];
-    const bool fastMove = (limits.movetime > 0 && limits.movetime <= FastMoveTime)
-                       || (limits.movestogo == 1 && limits.time[us] > 0
-                           && limits.time[us] <= FastMoveTime + limits.inc[us]);
-    const bool ponder = bool(options["Ponder"]) || limits.ponderMode || gamePonder;
+    const bool fastMove = fixedMove
+                       && fixedTime <= FastMoveTime + (limits.movetime > 0 ? TimePoint(0) : limits.inc[us]);
+    const bool ponder    = bool(options["Ponder"]) || limits.ponderMode || gamePonder;
+    const bool timedGame = !fixedMove && limits.use_time_management() && limits.time[us] > 0;
+    const bool shortGame = timedGame && gameBaseTime <= ShortGameMax + limits.inc[us];
 
     // Avoid_Sixty_Move_Draw for BestMove / BareKing: 0-1 s per move, a 1 minute
     // game without increment (sudden death), or analysis.
     constexpr TimePoint OneMinuteBase = 60 * 1000;
-    const bool oneMinute = limits.use_time_management() && limits.time[us] > 0 && !limits.movestogo
-                        && limits.inc[us] == 0 && gameBaseTime <= OneMinuteBase;
+    const bool oneMinute = timedGame && !limits.movestogo && limits.inc[us] == 0
+                        && gameBaseTime <= OneMinuteBase;
     sixtyFastGame = analysis || fastMove || oneMinute;
     // 搜索中连捉／杀判断: analysis, or Ponder (后台思考) except 0-1 s per move and a
     // 1 minute game without increment.
     RuleConfig::skySearchChase = analysis || (ponder && !fastMove && !oneMinute);
 
     if (WinPerf::is_engine_match())
-        limits.algo = SearchAlgorithm::ORIGINAL, limits.algoReason = "Engine Match";
+    {
+        limits.algo = limits.ponderAlgo = SearchAlgorithm::ORIGINAL;
+        limits.algoReason               = "Engine Match";
+    }
     else if (analysis)
-        limits.algo = SearchAlgorithm::IMPROVED_MULTIPV3, limits.algoReason = "Analysis";
-    else if (blitz)
-        limits.algo = SearchAlgorithm::IMPROVED_MULTIPV2, limits.algoReason = "Blitz";
-    else if (fastMove)
-        limits.algo = SearchAlgorithm::IMPROVED_MULTIPV2, limits.algoReason = "1s per move";
-    else if (ponder)
-        limits.algo = SearchAlgorithm::IMPROVED_MULTIPV3, limits.algoReason = "Ponder on";
+    {
+        limits.algo = limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV3;
+        limits.algoReason               = "Analysis";
+    }
+    else if (fixedMove)
+    {
+        if (!ponder)
+        {
+            limits.algo = limits.ponderAlgo = SearchAlgorithm::ORIGINAL;
+            limits.algoReason               = "Fixed time, Ponder off";
+        }
+        else if (fixedTime <= FixedFastMax)
+        {
+            limits.algo       = SearchAlgorithm::ORIGINAL;
+            limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV2;
+            limits.algoReason = "0-5s, Ponder on";
+        }
+        else
+        {
+            limits.algo       = SearchAlgorithm::IMPROVED_MULTIPV2;
+            limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV3;
+            limits.algoReason = "5s+, Ponder on";
+        }
+    }
+    else if (timedGame)
+    {
+        if (!ponder)
+        {
+            limits.algo = limits.ponderAlgo = SearchAlgorithm::ORIGINAL;
+            limits.algoReason               = "Timed game, Ponder off";
+        }
+        else if (shortGame)
+        {
+            limits.algo       = SearchAlgorithm::ORIGINAL;
+            limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV2;
+            limits.algoReason = "<=5m game, Ponder on";
+        }
+        else
+        {
+            limits.algo       = SearchAlgorithm::IMPROVED_MULTIPV2;
+            limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV3;
+            limits.algoReason = ">5m game, Ponder on";
+        }
+    }
     else
-        limits.algo = SearchAlgorithm::IMPROVED_MULTIPV2, limits.algoReason = "Ponder off";
+    {
+        limits.algo = limits.ponderAlgo = SearchAlgorithm::ORIGINAL;
+        limits.algoReason               = "Fixed depth/nodes";
+    }
 }
 
 void Engine::new_game_state() {

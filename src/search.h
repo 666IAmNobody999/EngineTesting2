@@ -377,6 +377,7 @@ struct LimitsType {
         nodes                                       = 0;
         ponderMode = forceImproved = false;
         algo                       = SearchAlgorithm::IMPROVED_MULTIPV3;
+        ponderAlgo                 = SearchAlgorithm::IMPROVED_MULTIPV3;
         algoReason                 = nullptr;
     }
 
@@ -389,7 +390,8 @@ struct LimitsType {
     bool                     ponderMode;
     bool                     forceImproved;  // bench: no info string Search Algorithm
     bool                     killerCheck = false;  // HumanKiller mate check: Best Move, silent
-    SearchAlgorithm          algo;           // chosen by Engine::go()
+    SearchAlgorithm          algo;           // chosen by Engine::go() for normal thinking
+    SearchAlgorithm          ponderAlgo;     // chosen by Engine::go() while pondering
     const char*              algoReason;     // why (info string), nullptr in bench
     // Avoid_Sixty_Move_Draw: searchmoves holds its first tier (captures or offers);
     // sixtyOffers the offers to fall back to after the captures, then all moves.
