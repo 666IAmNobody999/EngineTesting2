@@ -426,8 +426,13 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
       "Repetition Rule",
+#ifdef HS_YITIAN_EDITION
+      Option("YiTianRule var AsianRule var SkyRule var QiZheRule var YiTianRule var ChineseRule var ComputerRule",
+             "YiTianRule", [this](const Option& o) {
+#else
       Option("AsianRule var AsianRule var SkyRule var QiZheRule var YiTianRule var ChineseRule var ComputerRule",
              "AsianRule", [this](const Option& o) {
+#endif
                  using RR = RuleConfig::RepetitionRule;
 
                  RuleConfig::repetitionRule =
@@ -499,7 +504,11 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
              }));
 
     options.add(  //
+#ifdef HS_YITIAN_EDITION
+      "Sixty Move Rule", Option(false, [](const Option& o) {
+#else
       "Sixty Move Rule", Option(true, [](const Option& o) {
+#endif
           // The natural-move draw defaults on for non-YiTian rules and can be
           // freely toggled by the GUI; YiTianRule always forces it off in
           // RuleConfig::refresh_rule60() even if a GUI re-sends true.
@@ -519,7 +528,11 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
       "ScoreType",
+#ifdef HS_YITIAN_EDITION
+      Option("Elo var Elo var WinRate", "Elo", [](const Option& o) {
+#else
       Option("WinRate var Elo var WinRate", "WinRate", [](const Option& o) {
+#endif
           UCIEngine::scoreTypeMode = o == "WinRate" ? UCIEngine::ScoreTypeMode::WinRate
                                                     : UCIEngine::ScoreTypeMode::Elo;
           return std::nullopt;

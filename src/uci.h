@@ -58,7 +58,11 @@ class UCIEngine {
     static std::string to_lower(std::string str);
     static Move        to_move(const Position& pos, std::string str);
 
+#ifdef HS_YITIAN_EDITION
+    static inline ScoreTypeMode scoreTypeMode = ScoreTypeMode::Elo;
+#else
     static inline ScoreTypeMode scoreTypeMode = ScoreTypeMode::WinRate;
+#endif
 
     // UCCI 兼容: GUI 发 "ucci" 握手后进入 UCCI 模式。
     // UCCI 的 go 时间默认以「秒」为单位, GUI 发 "setoption usemillisec true" 后改为毫秒。

@@ -496,6 +496,12 @@ CXXFLAGS = $(ENV_CXXFLAGS) -Wall -Wcast-qual -fno-exceptions -std=c++17 $(EXTRAC
 DEPENDFLAGS = $(ENV_DEPENDFLAGS) -std=c++17
 LDFLAGS = $(ENV_LDFLAGS) $(EXTRALDFLAGS)
 
+# yitian=yes: default "Repetition Rule" YiTianRule (Sixty Move Rule off) and
+# "ScoreType" Elo (弈天棋缘版). Command-line variable reaches PGO/universal sub-makes.
+ifeq ($(yitian),yes)
+	CXXFLAGS += -DHS_YITIAN_EDITION=1
+endif
+
 ifeq ($(COMP),)
 	COMP=gcc
 endif

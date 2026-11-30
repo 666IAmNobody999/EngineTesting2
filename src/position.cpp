@@ -53,11 +53,19 @@ namespace RuleConfig {
 // Defaults: AsianRule with rule120, Sixty Move Rule on.
 // AsianRule/SkyRule/ChineseRule/QiZheRule keep the Sixty Move Rule on;
 // YiTianRule completely disables it (弈天需手动提和，防止超过 120 步后误判和而送子).
+#ifdef HS_YITIAN_EDITION
+RepetitionRule repetitionRule  = RepetitionRule::YITIAN;
+#else
 RepetitionRule repetitionRule  = RepetitionRule::ASIAN;
+#endif
 DrawRule       drawRule        = DrawRule::NONE;
 int            mateThreatDepth = 1;
 bool           skySearchChase  = false;
+#ifdef HS_YITIAN_EDITION
+bool           sixtyMoveRule   = false;
+#else
 bool           sixtyMoveRule   = true;
+#endif
 int            rule60MaxPly    = 120;
 int            rule60Limit     = 120;
 int            rule60KeyCap    = 120;

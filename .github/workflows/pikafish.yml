@@ -16,7 +16,7 @@ jobs:
       COMP: clang
       # Released file name. The build itself uses an ASCII name (pikafish-build*)
       # so that make, Intel SDE and the PGO bench never see a non-ASCII path.
-      EXE: 幻神商业引擎-${{ matrix.config.name }}-x86-64-universal${{ matrix.config.ext }}
+      EXE: ${{ matrix.config.exe }}
       # (not shipped); Windows and Linux embed pikafish.nnue in
       # the binary (make embed=yes), like Android.
       NET_REPO: ${{ vars.NET_REPO }}
@@ -30,12 +30,22 @@ jobs:
             os: windows-latest
             shell: msys2 {0}
             ext: .exe
+            exe: 幻神商业引擎-Windows-x86-64-universal.exe
+            yitian: 'no'
+          - name: Windows-YiTian
+            os: windows-latest
+            shell: msys2 {0}
+            ext: .exe
+            exe: 幻神商业引擎(弈天棋缘版)-Windows-x86-64-universal.exe
+            yitian: 'yes'
           # Linux: Ubuntu 22.04 (glibc 2.35) so that the binary also runs on
           # older distributions; libc++ is linked statically.
           - name: Linux
             os: ubuntu-22.04
             shell: bash
             ext: ''
+            exe: 幻神商业引擎-Linux-x86-64-universal
+            yitian: 'no'
     defaults:
       run:
         working-directory: src
@@ -98,7 +108,7 @@ jobs:
           fi
           BUILD=pikafish-build${{ matrix.config.ext }}
           # embed=yes: the net is embedded in the binary on every platform
-          make -j4 profile-build EXE=$BUILD embed=yes RUN_PREFIX="$SDE -future --"
+          make -j4 profile-build EXE=$BUILD embed=yes yitian=${{ matrix.config.yitian }} RUN_PREFIX="$SDE -future --"
           make strip EXE=$BUILD
           cp "$BUILD" "../$EXE"
 
