@@ -1884,6 +1884,24 @@ bool Position::sky_chase_exceeded() {
                                 | (pieces(them, PAWN) & HalfBB[us])))
                      || (qizhe && (att & Palace & HalfBB[them]));
             }
+            // QiZheRule: a quiet move that can deliver mate on the next move (一步杀)
+            // without directly attacking the palace (e.g. rook/cannon reaching the king's
+            // rank/file, knight reaching a checking square, crossed-river pawn near the
+            // palace, or king moving onto the enemy king's file).
+            if (qizhe && !maybe)
+            {
+                const Square   ksq     = king_square(them);
+                const Bitboard occ     = pieces();
+                const Bitboard kingPal = Palace & HalfBB[them];
+                if (pt == ROOK || pt == CANNON)
+                    maybe = bool(attacks_bb(ROOK, to, occ) & (PseudoAttacks[ROOK][ksq] | kingPal));
+                else if (pt == KNIGHT)
+                    maybe = bool(attacks_bb(KNIGHT, to, occ) & (PseudoAttacks[KNIGHT][ksq] | kingPal));
+                else if (pt == PAWN)
+                    maybe = bool(PseudoAttacks[KING + 3][to] & kingPal);
+                else if (pt == KING)
+                    maybe = file_of(to) == file_of(ksq);
+            }
             // Uncovered attacks through from (rook / cannon line, knight leg), or
             // the moved piece becoming a cannon screen at to.
             // Empty-board line tables first, so the slider lookups are rarely needed.
@@ -2363,13 +2381,43 @@ Value Position::detect_sky_cycle(int d, int ply) {
             const int mixedOldest = streak_oldest(mixed, offends);
 
             // QiZheRule 一将一杀 / 一捉一杀 (limit 6) vs 长捉 / 长杀 (limit 6):
-            // whoever started their streak first reaches the 7th move first and changes.
+            // simulate both counters with evasion moves (应将产生的捉／杀) not
+            // incrementing, matching SkyCounters::step().
             if (anyKill[mixed])
             {
-                if (capped && chaseOldest >= total - 2 && mixedOldest >= total - 2)
+                auto counts = [](const StateInfo* x) {
+                    return bool(x->checkersBB) || !x->previous->checkersBB;
+                };
+                int extra[2] = {0, 0}, cycleCnt[2] = {0, 0};
+                for (int i = d + mixed; i <= mixedOldest; i += 2)
+                    extra[mixed] += counts(all[i]);
+                for (int i = mixed; i < d; i += 2)
+                    cycleCnt[mixed] += counts(q[i]);
+                for (int i = d + chaser; i <= chaseOldest; i += 2)
+                    extra[chaser] += counts(all[i]);
+                for (int i = chaser; i < d; i += 2)
+                    cycleCnt[chaser] += counts(q[i]);
+
+                int when[2];
+                for (int side = 0; side < 2; ++side)
+                {
+                    if (cycleCnt[side] == 0)
+                    {
+                        when[side] = INT_MAX;
+                        continue;
+                    }
+                    int need = 7 - extra[side], t = 0;
+                    for (int rep = 0; need > 0 && rep < 10; ++rep)
+                        for (int i = d - 2 + side; i >= 0 && need > 0; i -= 2)
+                        {
+                            ++t;
+                            need -= counts(q[i]);
+                        }
+                    when[side] = need > 0 ? INT_MAX : side ? 2 * t - 1 : 2 * t;
+                }
+                if (when[0] == when[1])
                     return VALUE_DRAW;
-                return loss_for(chaseOldest > mixedOldest ? (chaser ? BColor : AColor)
-                                                          : (mixed ? BColor : AColor));
+                return loss_for(when[0] < when[1] ? AColor : BColor);
             }
 
             // The alternation starts with its first pure check.
