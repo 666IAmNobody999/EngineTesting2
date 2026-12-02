@@ -18,6 +18,7 @@
 
 #include "movegen.h"
 
+#include <algorithm>
 #include <cassert>
 
 #include "attacks.h"
@@ -150,7 +151,17 @@ Move* generate(const Position& pos, Move* moveList) {
 
     Color us = pos.side_to_move();
 
-    return generate_all<Type>(pos, moveList, us);
+    Move* end = generate_all<Type>(pos, moveList, us);
+
+    // Attack Mode = IronPawn: an opponent's unmoved center pawn can only be captured
+    // while giving check. In all other modes enemy_iron_pawn_sq() is SQ_NONE.
+    if constexpr (Type != QUIETS)
+        if (const Square ironSq = pos.enemy_iron_pawn_sq(); ironSq != SQ_NONE)
+            end = std::remove_if(moveList, end, [&](Move m) {
+                return m.to_sq() == ironSq && !pos.gives_check(m);
+            });
+
+    return end;
 }
 
 // Explicit template instantiations

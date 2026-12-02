@@ -152,12 +152,16 @@ Option& Option::operator=(const std::string& v) {
 
     assert(!type.empty());
 
-    // check: also accept True / FALSE ... from GUIs that do not send lower case
-    if (type == "check" && (v.size() == 4 || v.size() == 5))
+    // check: accept true/false (any case), 1/0, on/off, yes/no from various UCI/UCCI GUIs
+    if (type == "check")
     {
         std::string lower = v;
         for (char& c : lower)
             c = char(std::tolower(static_cast<unsigned char>(c)));
+        if (lower == "1" || lower == "on" || lower == "yes")
+            return *this = std::string("true");
+        if (lower == "0" || lower == "off" || lower == "no")
+            return *this = std::string("false");
         if (lower != v && (lower == "true" || lower == "false"))
             return *this = lower;
     }

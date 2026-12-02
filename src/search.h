@@ -190,7 +190,8 @@ enum class AttackMode {
     BARE_KING,
     HUMAN_LIKE,
     HUMAN_LIKE_BARE_KING,  // Bare King evaluation shaping + Human-like root choice
-    FORCED_DRAW
+    FORCED_DRAW,
+    IRON_PAWN              // Handicap iron center pawn (e3/e6): opponent may only capture with check
 };
 
 // Search Algorithm, chosen automatically by Engine::go() (no UCI option). Used
@@ -384,6 +385,7 @@ struct LimitsType {
     bool use_time_management() const { return time[WHITE] || time[BLACK]; }
 
     std::vector<std::string> searchmoves;
+    std::vector<std::string> banmoves;
     TimePoint                time[COLOR_NB], inc[COLOR_NB], npmsec, movetime, startTime;
     int                      movestogo, depth, mate, perft, infinite;
     u64                      nodes;

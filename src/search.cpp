@@ -2762,6 +2762,7 @@ AttackMode Search::Attack::parse(const OptionsMap& options) {
          : o == "HumanKiller"       ? (killerFull ? AttackMode::HUMAN_LIKE
                                                   : AttackMode::HUMAN_LIKE_BARE_KING)
          : o == "ForcedDraw"        ? AttackMode::FORCED_DRAW
+         : o == "IronPawn"          ? AttackMode::IRON_PAWN
                                     : AttackMode::BEST_MOVE;
 }
 

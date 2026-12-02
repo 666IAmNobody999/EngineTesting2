@@ -364,6 +364,30 @@ void ThreadPool::start_thinking(Position& pos, StateListPtr& states, Search::Lim
         for (const auto& m : MoveList<ALL>(pos))
             rootMoves.emplace_back(m);
 
+    // UCCI/UCI "banmoves" (变招): exclude banned root moves, keeping the full list
+    // only if every legal move would otherwise be removed.
+    if (!limits.banmoves.empty())
+    {
+        Search::RootMoves filtered;
+        filtered.reserve(rootMoves.size());
+        for (const auto& rm : rootMoves)
+        {
+            bool banned = false;
+            for (const auto& bm : limits.banmoves)
+            {
+                if (UCIEngine::to_move(pos, bm) == rm.pv[0])
+                {
+                    banned = true;
+                    break;
+                }
+            }
+            if (!banned)
+                filtered.push_back(rm);
+        }
+        if (!filtered.empty())
+            rootMoves = std::move(filtered);
+    }
+
     // SkyRule (天天象棋) / QiZheRule (棋者象棋) counters: drop root moves that exceed the mover's check /
     // chase / alternation counter, unless that would leave no move at all. Done once
     // per search here, so the search itself is not slowed down.

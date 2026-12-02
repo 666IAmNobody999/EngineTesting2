@@ -67,6 +67,7 @@ bool           sixtyMoveRule   = false;
 bool           sixtyMoveRule   = true;
 #endif
 int            rule60MaxPly    = 120;
+bool           ironPawnMode    = false;
 int            rule60Limit     = 120;
 int            rule60KeyCap    = 120;
 int            rule60EvalDiv   = 244;
@@ -149,6 +150,7 @@ namespace Zobrist {
 
 Key psq[PIECE_NB][SQUARE_NB];
 Key side, noPawns;
+Key ironPawn[COLOR_NB];
 }
 
 namespace {
@@ -197,6 +199,8 @@ void Position::init() {
 
     Zobrist::side    = rng.rand<Key>();
     Zobrist::noPawns = rng.rand<Key>();
+    Zobrist::ironPawn[WHITE] = rng.rand<Key>();
+    Zobrist::ironPawn[BLACK] = rng.rand<Key>();
 }
 
 
@@ -471,6 +475,46 @@ void Position::set_state() const {
 
     if (sideToMove == BLACK)
         st->key ^= Zobrist::side;
+
+    // Attack Mode = IronPawn (铁中兵让子模式): auto-detect the handicap-giving side
+    // from the root FEN (fewer knights first, then lower weighted material; if equal,
+    // both unmoved center pawns e3/e6 are protected).
+    st->ironPawnMask = 0;
+    if (RuleConfig::ironPawnMode)
+    {
+        const bool redMid = piece_on(SQ_E3) == W_PAWN;
+        const bool blkMid = piece_on(SQ_E6) == B_PAWN;
+        if (redMid || blkMid)
+        {
+            const int wN = count<KNIGHT>(WHITE);
+            const int bN = count<KNIGHT>(BLACK);
+            auto mat_score = [&](Color c) {
+                return 9 * count<ROOK>(c) + 4 * count<CANNON>(c) + 4 * count<KNIGHT>(c)
+                     + 2 * count<ADVISOR>(c) + 2 * count<BISHOP>(c) + count<PAWN>(c);
+            };
+            u8 mask = 0;
+            if (wN < bN)
+                mask = redMid ? 1u : 0u;
+            else if (bN < wN)
+                mask = blkMid ? 2u : 0u;
+            else
+            {
+                const int wM = mat_score(WHITE);
+                const int bM = mat_score(BLACK);
+                if (wM < bM)
+                    mask = redMid ? 1u : 0u;
+                else if (bM < wM)
+                    mask = blkMid ? 2u : 0u;
+                else
+                    mask = (redMid ? 1u : 0u) | (blkMid ? 2u : 0u);
+            }
+            st->ironPawnMask = mask;
+            if (mask & 1u)
+                st->key ^= Zobrist::ironPawn[WHITE];
+            if (mask & 2u)
+                st->key ^= Zobrist::ironPawn[BLACK];
+        }
+    }
 }
 
 
@@ -609,21 +653,30 @@ bool Position::legal(Move m) const {
 
     // If the moving piece is a king, check whether the destination square is
     // attacked by the opponent.
+    bool ok = false;
     if (type_of(piece_on(from)) == KING)
-        return !(to & threats_by(ALL_PIECES));
-
+        ok = !(to & threats_by(ALL_PIECES));
     // If we don't need full check. A non-king move is always legal when either:
     // 1. Not moving a pinned piece.
     // 2. Moving a pinned non-cannon piece and aligned with king.
     // 3. Moving a pinned cannon and aligned with king but it's not a capture move.
-    if (!st->needFullCheck
-        && (!(blockers_for_king(us) & from)
-            || (((type_of(piece_on(from)) != CANNON) || !capture(m))
-                && aligned(from, to, king_square(us)))))
-        return true;
+    else if (!st->needFullCheck
+             && (!(blockers_for_king(us) & from)
+                 || (((type_of(piece_on(from)) != CANNON) || !capture(m))
+                     && aligned(from, to, king_square(us)))))
+        ok = true;
+    else
+        // A non-king move is legal if the king is not under attack after the move.
+        ok = !(checkers_to(~us, king_square(us), occupied) & ~square_bb(to));
 
-    // A non-king move is legal if the king is not under attack after the move.
-    return !(checkers_to(~us, king_square(us), occupied) & ~square_bb(to));
+    if (!ok)
+        return false;
+
+    // IronPawn rule: the opponent's unmoved center pawn can only be captured while giving check.
+    if (const Square ironSq = enemy_iron_pawn_sq(); ironSq != SQ_NONE && to == ironSq)
+        return gives_check(m);
+
+    return true;
 }
 
 
@@ -756,6 +809,20 @@ void Position::do_move(Move                      m,
 
     // Update hash key
     k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
+    // IronPawn: once a protected center pawn moves or is captured (with check), its protection ends.
+    if (st->ironPawnMask)
+    {
+        if ((st->ironPawnMask & 1u) && (from == SQ_E3 || to == SQ_E3))
+        {
+            st->ironPawnMask &= ~1u;
+            k ^= Zobrist::ironPawn[WHITE];
+        }
+        if ((st->ironPawnMask & 2u) && (from == SQ_E6 || to == SQ_E6))
+        {
+            st->ironPawnMask &= ~2u;
+            k ^= Zobrist::ironPawn[BLACK];
+        }
+    }
     // Update the key with the final value
     st->key = k;
 

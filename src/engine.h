@@ -166,6 +166,11 @@ class Engine {
     bool        kpPrevValid = false;  // side to move of the previous search
     Color       kpPrevUs    = WHITE;
     Key         kpPrevKey   = 0;      // root of the previous search
+    // Last position passed to set_position(), so toggling Attack Mode = IronPawn
+    // mid-game immediately recomputes the iron pawn state without waiting for a new position.
+    std::string              lastFen;
+    std::vector<std::string> lastMoves;
+
     // HumanKiller: the mate check of the previous move saw a mate for us
     bool   killerPrevMate = false;
     Key    killerPrevKey  = 0;

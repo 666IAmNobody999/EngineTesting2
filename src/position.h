@@ -72,6 +72,9 @@ extern int            mateThreatDepth;
 extern bool           skySearchChase;
 extern bool           sixtyMoveRule;
 extern int            rule60MaxPly;
+// Attack Mode = IronPawn (铁中兵让子模式): tracks unmoved center pawn (e3/e6) of the
+// handicap-giving side; the opponent may only capture it while giving check.
+extern bool           ironPawnMode;
 
 // Derived rule-60 constants, refreshed by refresh_rule60() whenever one of the two
 // options above changes. Every hot path reads exactly one of these instead of
@@ -165,9 +168,11 @@ struct StateInfo {
     i16   check10[COLOR_NB];
     int   rule60;
     int   pliesFromNull;
-    // Cached repetition look-behind window (resets on capture or null move;
-    // occupies the 4-byte alignment padding before `key`, so sizeof(StateInfo) is unchanged).
-    int   repWindow;
+    // Cached repetition look-behind window (resets on capture or null move) and
+    // IronPawn mask (bit 0 = WHITE e3 unmoved, bit 1 = BLACK e6 unmoved; 0 when off).
+    // Together they occupy the same 4 bytes as the old int repWindow, so sizeof(StateInfo) is unchanged.
+    i16   repWindow;
+    u8    ironPawnMask;
 
     // Not copied when making a move (will be recomputed anyhow)
     Key        key;
@@ -266,7 +271,8 @@ class Position {
     Bitboard threats_by(PieceType pt) const;
 
     // Properties of moves
-    bool  legal(Move m) const;
+    bool   legal(Move m) const;
+    Square enemy_iron_pawn_sq() const;
     bool  capture(Move m) const;
     bool  gives_check(Move m) const;
     Piece moved_piece(Move m) const;
@@ -379,6 +385,11 @@ class Position {
 std::ostream& operator<<(std::ostream& os, const Position& pos);
 
 inline Color Position::side_to_move() const { return sideToMove; }
+
+inline Square Position::enemy_iron_pawn_sq() const {
+    const Color them = ~sideToMove;
+    return (st->ironPawnMask & (1u << them)) ? (them == WHITE ? SQ_E3 : SQ_E6) : SQ_NONE;
+}
 
 inline Piece Position::piece_on(Square s) const {
     assert(is_ok(s));

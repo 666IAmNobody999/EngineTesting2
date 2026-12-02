@@ -74,9 +74,10 @@ class UCIEngine {
     auto& engine_options() { return engine.get_options(); }
 
    private:
-    Engine      engine;
-    CommandLine cli;
-    std::string currentCmd;
+    Engine                   engine;
+    CommandLine              cli;
+    std::string              currentCmd;
+    std::vector<std::string> bannedMoves;  // UCCI/UCI "banmoves" for the current position
 
     static void print_info_string(std::string_view str);
 

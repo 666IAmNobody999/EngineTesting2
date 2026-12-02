@@ -148,7 +148,15 @@ void UCIEngine::loop() {
                       << engine.get_options().to_ucci_string() << "\n"
                       << "ucciok" << sync_endl;
         }
-        else if (token == "banmoves" || token == "probe")
+        else if (token == "banmoves")
+        {
+            // UCCI / Xiangqi GUI "变招": ban listed root moves for the current position.
+            // Sending "banmoves" with no moves clears the list.
+            bannedMoves.clear();
+            while (is >> token)
+                bannedMoves.push_back(to_lower(token));
+        }
+        else if (token == "probe")
         {
             // UCCI 指令, 暂不支持, 静默忽略
         }
@@ -163,13 +171,17 @@ void UCIEngine::loop() {
             go(is);
         }
         else if (token == "position")
+        {
+            bannedMoves.clear();
             position(is);
+        }
         else if (token == "fen")
         {
             std::string rest;
             std::getline(is, rest);
             if (rest.find('/') != std::string::npos || rest.find("startpos") != std::string::npos)
             {
+                bannedMoves.clear();
                 std::istringstream fen_is("fen " + rest);
                 position(fen_is);
             }
@@ -179,7 +191,10 @@ void UCIEngine::loop() {
             }
         }
         else if (token == "ucinewgame" || token == "uccinewgame")
+        {
+            bannedMoves.clear();
             engine.new_game();
+        }
         else if (token == "isready")
         {
             engine.idle_other_pikafish();
@@ -189,6 +204,7 @@ void UCIEngine::loop() {
         // Add custom non-UCI commands, mainly for debugging purposes.
         else if (token == "flip")
         {
+            bannedMoves.clear();
             if (auto err = engine.flip())
             {
                 terminate_on_critical_error(err->what());
@@ -243,13 +259,44 @@ Search::LimitsType UCIEngine::parse_limits(std::istream& is) {
         ucciTime = true;
     };
 
-    while (is >> token)
+    auto is_iccs_move = [](const std::string& s) {
+        return s.size() == 4 && s[0] >= 'a' && s[0] <= 'i' && s[1] >= '0' && s[1] <= '9'
+            && s[2] >= 'a' && s[2] <= 'i' && s[3] >= '0' && s[3] <= '9';
+    };
+
+    std::string pendingToken;
+    auto next_token = [&](std::string& out) -> bool {
+        if (!pendingToken.empty())
+        {
+            out = std::move(pendingToken);
+            pendingToken.clear();
+            return true;
+        }
+        return bool(is >> out);
+    };
+
+    while (next_token(token))
     {
         if (token == "searchmoves")  // Needs to be the last command on the line
         {
-            while (is >> token)
+            while (next_token(token))
                 limits.searchmoves.push_back(to_lower(token));
             break;
+        }
+        else if (token == "banmoves")
+        {
+            while (next_token(token))
+            {
+                std::string low = to_lower(token);
+                if (is_iccs_move(low))
+                    limits.banmoves.push_back(std::move(low));
+                else
+                {
+                    pendingToken = std::move(token);
+                    break;
+                }
+            }
+            continue;
         }
 
         else if (token == "wtime")
@@ -336,6 +383,9 @@ Search::LimitsType UCIEngine::parse_limits(std::istream& is) {
 void UCIEngine::go(std::istringstream& is) {
 
     Search::LimitsType limits = parse_limits(is);
+    for (const auto& bm : bannedMoves)
+        if (std::find(limits.banmoves.begin(), limits.banmoves.end(), bm) == limits.banmoves.end())
+            limits.banmoves.push_back(bm);
 
     // 调试信息: 方便在 GUI 引擎日志里确认步时与线程数是否正确收到
     {

@@ -397,10 +397,21 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // of Bare King live in the transposition table, so switching modes clears it.
     options.add(  //
       "Attack Mode",
-      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw",
+      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw var IronPawn",
              "BestMove",
-             [this](const Option&) {
+             [this](const Option& o) {
                  Search::Attack::killerFull = false, killerPrevMate = false;
+                 const bool newIron = (o == "IronPawn");
+                 if (newIron != RuleConfig::ironPawnMode)
+                 {
+                     RuleConfig::ironPawnMode = newIron;
+                     if (!lastFen.empty())
+                     {
+                         auto fenCopy   = lastFen;
+                         auto movesCopy = lastMoves;
+                         set_position(fenCopy, movesCopy);
+                     }
+                 }
                  search_clear();
                  return std::nullopt;
              }));
@@ -560,7 +571,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // at full strength in every Attack Mode but Forced Draw; nothing happens when
     // the file does not exist. A relative "EngineKnowledge File" is looked for next
     // to the engine, then in the working directory.
-    options.add("EngineKnowledge", Option(true));
+    options.add("EngineKnowledge", Option(false));
     options.add("EngineKnowledge File", Option("EngineKnowledge.bin"));
     options.add("Knowledge Mode",
                 Option("BestMove var BestMove var Normal var FullyRandom", "BestMove"));
@@ -636,18 +647,20 @@ void Engine::go(Search::LimitsType& limits) {
     // pondering, bench or with a searchmoves list. The book move is the only
     // root move and a depth 1 search sends the usual info and bestmove.
     if (!limits.infinite && !limits.ponderMode && !limits.forceImproved
-        && limits.searchmoves.empty()
+        && limits.searchmoves.empty() && limits.banmoves.empty()
         && (limits.use_time_management() || limits.movetime || limits.depth || limits.nodes))
     {
         // With a strength handicap (UCI_LimitStrength, TianTian Skill Level or
         // Skill Level below 20) the human-like book of xqbook.h, otherwise, except
-        // in Forced Draw, EngineKnowledge.bin when the option is on and the file
-        // exists.
-        Move m = Move::none();
+        // in Forced Draw and IronPawn, EngineKnowledge.bin when the option is on
+        // and the file exists.
+        Move       m          = Move::none();
+        const auto attackMode = Search::Attack::parse(options);
         if (const int maxDepth = book_max_depth(options))
             m = book_move(pos, maxDepth, persona_seed(options));
         else if (bool(options["EngineKnowledge"])
-                 && Search::Attack::parse(options) != Search::AttackMode::FORCED_DRAW)
+                 && attackMode != Search::AttackMode::FORCED_DRAW
+                 && attackMode != Search::AttackMode::IRON_PAWN)
         {
             const auto km = options["Knowledge Mode"] == "Normal"      ? Knowledge::Mode::NORMAL
                           : options["Knowledge Mode"] == "FullyRandom" ? Knowledge::Mode::FULLY_RANDOM
@@ -714,7 +727,8 @@ bool Engine::from_game(Key k, int plies, bool exact) const {
 // any other mode, with a strength handicap or a depth / nodes / mate limit.
 bool Engine::killer_check_needed(const Search::LimitsType& limits) {
     if (options["Attack Mode"] != "HumanKiller" || Search::Attack::killerFull
-        || limits.forceImproved || !limits.searchmoves.empty() || limits.sixtyGuard
+        || limits.forceImproved || !limits.searchmoves.empty() || !limits.banmoves.empty()
+        || limits.sixtyGuard
         || limits.depth || limits.nodes || limits.mate || !states.get())
         return false;
     if (int(options["Skill Level"]) < 20 || Search::Skill::human_elo(options))
@@ -1003,7 +1017,7 @@ void Engine::new_game() {
 void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
     constexpr int SixtyWindow = 6;
 
-    if (!limits.searchmoves.empty() || limits.forceImproved)
+    if (!limits.searchmoves.empty() || !limits.banmoves.empty() || limits.forceImproved)
         return;
 
     // HumanLike / HumanKiller / HumanLikeBareKing: always, whatever the option. BestMove / BareKing:
@@ -1145,7 +1159,9 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
         killer_check_join();
     }
     // Drop the old state and create a new one
-    states   = StateListPtr(new std::deque<StateInfo>(1));
+    lastFen   = fen;
+    lastMoves = moves;
+    states    = StateListPtr(new std::deque<StateInfo>(1));
     auto err = pos.set(fen, &states->back());
     if (err.has_value())
         return err;
