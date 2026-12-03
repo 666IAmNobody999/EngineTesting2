@@ -169,7 +169,12 @@ struct StateInfo {
     int   rule60;
     int   pliesFromNull;
     // Cached repetition look-behind window (resets on capture or null move) and
-    // IronPawn mask (bit 0 = WHITE e3 unmoved, bit 1 = BLACK e6 unmoved; 0 when off).
+    // IronPawn mask (0 when off):
+    //   bit 0: WHITE e3 center pawn unmoved
+    //   bit 1: BLACK e6 center pawn unmoved
+    //   bit 2/3: two-knight handicap side's left/right corner rook (a0/i0 or a9/i9) unmoved
+    //   bit 4/5: two-knight handicap side's straight rook on b0/h0 (or b9/h9) protected from enemy cannon
+    //   bit 6: two-knight handicap side is BLACK (0 = WHITE)
     // Together they occupy the same 4 bytes as the old int repWindow, so sizeof(StateInfo) is unchanged.
     i16   repWindow;
     u8    ironPawnMask;
@@ -272,7 +277,9 @@ class Position {
 
     // Properties of moves
     bool   legal(Move m) const;
-    Square enemy_iron_pawn_sq() const;
+    bool     iron_pawn_active() const;
+    Square   enemy_iron_pawn_sq() const;
+    Bitboard enemy_iron_rook_bb() const;
     bool  capture(Move m) const;
     bool  gives_check(Move m) const;
     Piece moved_piece(Move m) const;
@@ -386,9 +393,36 @@ std::ostream& operator<<(std::ostream& os, const Position& pos);
 
 inline Color Position::side_to_move() const { return sideToMove; }
 
+inline bool Position::iron_pawn_active() const { return st->ironPawnMask != 0; }
+
 inline Square Position::enemy_iron_pawn_sq() const {
     const Color them = ~sideToMove;
     return (st->ironPawnMask & (1u << them)) ? (them == WHITE ? SQ_E3 : SQ_E6) : SQ_NONE;
+}
+
+inline Bitboard Position::enemy_iron_rook_bb() const {
+    const u8 prot = st->ironPawnMask & 0x30u;
+    if (!prot)
+        return 0;
+    const Color owner = (st->ironPawnMask & 0x40u) ? BLACK : WHITE;
+    if (owner == sideToMove)
+        return 0;
+    Bitboard bb = 0;
+    if (owner == WHITE)
+    {
+        if (prot & 0x10u)
+            bb |= SQ_B0;
+        if (prot & 0x20u)
+            bb |= SQ_H0;
+    }
+    else
+    {
+        if (prot & 0x10u)
+            bb |= SQ_B9;
+        if (prot & 0x20u)
+            bb |= SQ_H9;
+    }
+    return bb;
 }
 
 inline Piece Position::piece_on(Square s) const {

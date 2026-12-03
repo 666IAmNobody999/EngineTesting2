@@ -151,6 +151,7 @@ namespace Zobrist {
 Key psq[PIECE_NB][SQUARE_NB];
 Key side, noPawns;
 Key ironPawn[COLOR_NB];
+Key ironRook[4];
 }
 
 namespace {
@@ -201,6 +202,8 @@ void Position::init() {
     Zobrist::noPawns = rng.rand<Key>();
     Zobrist::ironPawn[WHITE] = rng.rand<Key>();
     Zobrist::ironPawn[BLACK] = rng.rand<Key>();
+    for (int i = 0; i < 4; ++i)
+        Zobrist::ironRook[i] = rng.rand<Key>();
 }
 
 
@@ -478,21 +481,24 @@ void Position::set_state() const {
 
     // Attack Mode = IronPawn (铁中兵让子模式): auto-detect the handicap-giving side
     // from the root FEN (fewer knights first, then lower weighted material; if equal,
-    // both unmoved center pawns e3/e6 are protected).
+    // both unmoved center pawns e3/e6 are protected). For two-knight handicaps only,
+    // also enforce "不打出林车": once a straight rook moves a0->b0 / i0->h0 (or a9->b9 /
+    // i9->h9 for BLACK), enemy cannons cannot capture it until it leaves that square.
     st->ironPawnMask = 0;
     if (RuleConfig::ironPawnMode)
     {
         const bool redMid = piece_on(SQ_E3) == W_PAWN;
         const bool blkMid = piece_on(SQ_E6) == B_PAWN;
+        const int  wN     = count<KNIGHT>(WHITE);
+        const int  bN     = count<KNIGHT>(BLACK);
+        u8         mask   = 0;
+
         if (redMid || blkMid)
         {
-            const int wN = count<KNIGHT>(WHITE);
-            const int bN = count<KNIGHT>(BLACK);
             auto mat_score = [&](Color c) {
                 return 9 * count<ROOK>(c) + 4 * count<CANNON>(c) + 4 * count<KNIGHT>(c)
                      + 2 * count<ADVISOR>(c) + 2 * count<BISHOP>(c) + count<PAWN>(c);
             };
-            u8 mask = 0;
             if (wN < bN)
                 mask = redMid ? 1u : 0u;
             else if (bN < wN)
@@ -508,12 +514,50 @@ void Position::set_state() const {
                 else
                     mask = (redMid ? 1u : 0u) | (blkMid ? 2u : 0u);
             }
-            st->ironPawnMask = mask;
-            if (mask & 1u)
-                st->key ^= Zobrist::ironPawn[WHITE];
-            if (mask & 2u)
-                st->key ^= Zobrist::ironPawn[BLACK];
         }
+
+        if (wN == 0 && bN == 2)
+        {
+            if (piece_on(SQ_A0) == W_ROOK)
+                mask |= 0x04u;
+            else if (piece_on(SQ_B0) == W_ROOK && empty(SQ_A0))
+                mask |= 0x10u;
+
+            if (piece_on(SQ_I0) == W_ROOK)
+                mask |= 0x08u;
+            else if (piece_on(SQ_H0) == W_ROOK && empty(SQ_I0))
+                mask |= 0x20u;
+        }
+        else if (bN == 0 && wN == 2)
+        {
+            u8 rmask = 0;
+            if (piece_on(SQ_A9) == B_ROOK)
+                rmask |= 0x04u;
+            else if (piece_on(SQ_B9) == B_ROOK && empty(SQ_A9))
+                rmask |= 0x10u;
+
+            if (piece_on(SQ_I9) == B_ROOK)
+                rmask |= 0x08u;
+            else if (piece_on(SQ_H9) == B_ROOK && empty(SQ_I9))
+                rmask |= 0x20u;
+
+            if (rmask)
+                mask |= rmask | 0x40u;
+        }
+
+        st->ironPawnMask = mask;
+        if (mask & 0x01u)
+            st->key ^= Zobrist::ironPawn[WHITE];
+        if (mask & 0x02u)
+            st->key ^= Zobrist::ironPawn[BLACK];
+        if (mask & 0x04u)
+            st->key ^= Zobrist::ironRook[0];
+        if (mask & 0x08u)
+            st->key ^= Zobrist::ironRook[1];
+        if (mask & 0x10u)
+            st->key ^= Zobrist::ironRook[2];
+        if (mask & 0x20u)
+            st->key ^= Zobrist::ironRook[3];
     }
 }
 
@@ -672,9 +716,17 @@ bool Position::legal(Move m) const {
     if (!ok)
         return false;
 
-    // IronPawn rule: the opponent's unmoved center pawn can only be captured while giving check.
-    if (const Square ironSq = enemy_iron_pawn_sq(); ironSq != SQ_NONE && to == ironSq)
-        return gives_check(m);
+    // IronPawn rules:
+    // 1. The opponent's unmoved center pawn can only be captured while giving check.
+    // 2. Two-knight handicap "不打出林车": enemy cannons cannot capture a protected straight rook.
+    if (st->ironPawnMask)
+    {
+        if (const Square ironSq = enemy_iron_pawn_sq(); ironSq != SQ_NONE && to == ironSq)
+            return gives_check(m);
+        if (const Bitboard rookBB = enemy_iron_rook_bb();
+            rookBB && (rookBB & to) && type_of(piece_on(from)) == CANNON)
+            return false;
+    }
 
     return true;
 }
@@ -809,18 +861,67 @@ void Position::do_move(Move                      m,
 
     // Update hash key
     k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
-    // IronPawn: once a protected center pawn moves or is captured (with check), its protection ends.
+    // IronPawn: update center-pawn and two-knight straight-rook ("出林车") protection masks.
     if (st->ironPawnMask)
     {
-        if ((st->ironPawnMask & 1u) && (from == SQ_E3 || to == SQ_E3))
+        if ((st->ironPawnMask & 0x01u) && (from == SQ_E3 || to == SQ_E3))
         {
-            st->ironPawnMask &= ~1u;
+            st->ironPawnMask &= ~0x01u;
             k ^= Zobrist::ironPawn[WHITE];
         }
-        if ((st->ironPawnMask & 2u) && (from == SQ_E6 || to == SQ_E6))
+        if ((st->ironPawnMask & 0x02u) && (from == SQ_E6 || to == SQ_E6))
         {
-            st->ironPawnMask &= ~2u;
+            st->ironPawnMask &= ~0x02u;
             k ^= Zobrist::ironPawn[BLACK];
+        }
+        if (st->ironPawnMask & 0x3Cu)
+        {
+            const bool   blkOwner = (st->ironPawnMask & 0x40u) != 0;
+            const Square origL    = blkOwner ? SQ_A9 : SQ_A0;
+            const Square origR    = blkOwner ? SQ_I9 : SQ_I0;
+            const Square outL     = blkOwner ? SQ_B9 : SQ_B0;
+            const Square outR     = blkOwner ? SQ_H9 : SQ_H0;
+
+            if (st->ironPawnMask & 0x04u)
+            {
+                if (from == origL || to == origL)
+                {
+                    st->ironPawnMask &= ~0x04u;
+                    k ^= Zobrist::ironRook[0];
+                    if (from == origL && to == outL)
+                    {
+                        st->ironPawnMask |= 0x10u;
+                        k ^= Zobrist::ironRook[2];
+                    }
+                }
+            }
+            else if ((st->ironPawnMask & 0x10u) && (from == outL || to == outL))
+            {
+                st->ironPawnMask &= ~0x10u;
+                k ^= Zobrist::ironRook[2];
+            }
+
+            if (st->ironPawnMask & 0x08u)
+            {
+                if (from == origR || to == origR)
+                {
+                    st->ironPawnMask &= ~0x08u;
+                    k ^= Zobrist::ironRook[1];
+                    if (from == origR && to == outR)
+                    {
+                        st->ironPawnMask |= 0x20u;
+                        k ^= Zobrist::ironRook[3];
+                    }
+                }
+            }
+            else if ((st->ironPawnMask & 0x20u) && (from == outR || to == outR))
+            {
+                st->ironPawnMask &= ~0x20u;
+                k ^= Zobrist::ironRook[3];
+            }
+
+            if (!(st->ironPawnMask & 0x3Cu))
+                st->ironPawnMask &= ~0x40u;
         }
     }
     // Update the key with the final value

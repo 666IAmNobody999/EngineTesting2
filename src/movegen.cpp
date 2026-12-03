@@ -153,13 +153,25 @@ Move* generate(const Position& pos, Move* moveList) {
 
     Move* end = generate_all<Type>(pos, moveList, us);
 
-    // Attack Mode = IronPawn: an opponent's unmoved center pawn can only be captured
-    // while giving check. In all other modes enemy_iron_pawn_sq() is SQ_NONE.
+    // Attack Mode = IronPawn:
+    // 1. An opponent's unmoved center pawn can only be captured while giving check.
+    // 2. Two-knight handicap "不打出林车": enemy cannons cannot capture a protected straight rook.
+    // In all other modes iron_pawn_active() is false.
     if constexpr (Type != QUIETS)
-        if (const Square ironSq = pos.enemy_iron_pawn_sq(); ironSq != SQ_NONE)
-            end = std::remove_if(moveList, end, [&](Move m) {
-                return m.to_sq() == ironSq && !pos.gives_check(m);
-            });
+        if (pos.iron_pawn_active())
+        {
+            const Square   ironSq = pos.enemy_iron_pawn_sq();
+            const Bitboard rookBB = pos.enemy_iron_rook_bb();
+            if (ironSq != SQ_NONE || rookBB)
+                end = std::remove_if(moveList, end, [&](Move m) {
+                    const Square to = m.to_sq();
+                    if (ironSq != SQ_NONE && to == ironSq && !pos.gives_check(m))
+                        return true;
+                    if (rookBB && (rookBB & to) && type_of(pos.piece_on(m.from_sq())) == CANNON)
+                        return true;
+                    return false;
+                });
+        }
 
     return end;
 }
