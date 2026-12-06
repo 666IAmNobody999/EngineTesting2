@@ -201,7 +201,7 @@ struct StateInfo {
     Move       move;
 
     // Helper used only to keep our stable idBoard synchronized on full undo.
-    int        skyCapturedId;
+    u8         skyCapturedId;
 
     // SkyRule / QiZheRule: consecutive non-capturing checks of the side that made
     // this move (0 when this move is not one), maintained by do_move(), and the
@@ -384,7 +384,7 @@ class Position {
     BloomFilter filter;
 
     // Board for chasing detection
-    int idBoard[SQUARE_NB];
+    u8 idBoard[SQUARE_NB];
 
     Dirties scratchDirties;
 };

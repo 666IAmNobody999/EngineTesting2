@@ -1497,6 +1497,8 @@ void Search::Worker::do_move(Position&  pos,
     prefetch(&(*(&ss - 3)->continuationCorrectionHistory)[pc][to]);
     prefetch(&(*(&ss - 5)->continuationCorrectionHistory)[pc][to]);
 
+    ss.captureToAttacked = capture && bool(pos.threats_by(ALL_PIECES) & to);
+
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
@@ -1509,6 +1511,7 @@ void Search::Worker::do_move(Position&  pos,
 
 void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss) {
     pos.do_null_move(st);
+    ss->captureToAttacked             = false;
     ss->currentMove                   = Move::null();
     ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
@@ -1859,6 +1862,10 @@ Value Search::Worker::search(
                 return nullValue;
             }
         }
+        // If the null move search only just failed low, a real move is likely
+        // to hold beta, so search the rest of the node one ply shallower.
+        else if (nullValue < beta && nullValue >= beta - 57 && depth >= 2)
+            depth--;
     }
 
     improving |= ss->staticEval >= beta;
@@ -2004,8 +2011,10 @@ moves_loop:  // When in check, search starts here
 
             if (capture || givesCheck)
             {
-                Piece capturedPiece = pos.piece_on(move.to_sq());
-                int   captHist = captureHistory[movedPiece][move.to_sq()][type_of(capturedPiece)];
+                const bool  toAttacked    = bool(pos.threats_by(ALL_PIECES) & move.to_sq());
+                const Piece capturedPiece = pos.piece_on(move.to_sq());
+                const int   captHist =
+                  captureHistory[movedPiece][move.to_sq()][toAttacked][type_of(capturedPiece)];
 
                 // Futility pruning for captures
                 if (!givesCheck && lmrDepth < 19)
@@ -2144,64 +2153,69 @@ moves_loop:  // When in check, search starts here
 
         // Step 18. Compute and apply late moves reductions/extensions (LMR)
 
-        // Decrease reduction for PvNodes (*Scaler)
-        if (ss->ttPv)
-            r -= 2357 + PvNode * 959 + (ttData.value > alpha) * 1114
-               + (ttData.depth >= depth) * (1136 + cutNode * 920);
-
-        // Base reduction offset to compensate for other tweaks
-        r += 858;
-
-        r -= moveCount * 64;
-        r -= std::abs(correctionValue) / 30382;
-
-        // Increase reduction for cut nodes
-        if (cutNode)
-            r += 3226 + 1036 * !ttData.move;
-
-        // Increase reduction if ttMove is a capture
-        if (ttCapture)
-            r += 1553;
-
-        // Increase reduction if next ply has a lot of fail high
-        if ((ss + 1)->cutoffCnt > 1)
-            r += 259 + 1019 * ((ss + 1)->cutoffCnt > 2) + 1014 * allNode;
-
-        // For first picked move (ttMove) reduce reduction
-        else if (move == ttData.move)
-            r -= 2711;
-
-        if (capture)
-            ss->statScore = 962 * int(PieceValue[pos.captured_piece()]) / 128
-                          + captureHistory[movedPiece][move.to_sq()][type_of(pos.captured_piece())];
-        else
-            ss->statScore =
-              (2044 * mainHistory[us][move.raw()] + 1142 * (*contHist[0])[movedPiece][move.to_sq()]
-               + 1020 * (*contHist[1])[movedPiece][move.to_sq()])
-              / 1024;
-
-        // Decrease/increase reduction for moves with a good/bad history
-        r -= ss->statScore * 956 / 8192;
-
-        // In CN vs R endgames, search King/Cannon/Knight maneuvers deeper and reduce Bishop/Advisor shuffles
-        if (cnVsR && !capture)
+        if (PvNode || depth > 1 || newDepth > 0)
         {
-            if (cnVsRKeyPiece)
-                r -= 2048;
-            else if (type_of(movedPiece) == BISHOP || type_of(movedPiece) == ADVISOR)
-                r += 1024;
+            // Decrease reduction for PvNodes (*Scaler)
+            if (ss->ttPv)
+                r -= 2357 + PvNode * 959 + (is_valid(ttData.value) && ttData.value > alpha) * 1114
+                   + (ttData.depth >= depth) * (1136 + cutNode * 920);
+
+            // Base reduction offset to compensate for other tweaks
+            r += 858;
+
+            r -= moveCount * 64;
+            r -= std::abs(correctionValue) / 30382;
+
+            // Increase reduction for cut nodes
+            if (cutNode)
+                r += 3226 + 1036 * !ttData.move;
+
+            // Increase reduction if ttMove is a capture
+            if (ttCapture)
+                r += 1553;
+
+            // Increase reduction if next ply has a lot of fail high
+            if ((ss + 1)->cutoffCnt > 1)
+                r += 259 + 1019 * ((ss + 1)->cutoffCnt > 2) + 1014 * allNode;
+
+            // For first picked move (ttMove) reduce reduction
+            else if (move == ttData.move)
+                r -= 2711;
+
+            if (capture)
+                ss->statScore =
+                  962 * int(PieceValue[pos.captured_piece()]) / 128
+                  + captureHistory[movedPiece][move.to_sq()][ss->captureToAttacked]
+                                  [type_of(pos.captured_piece())];
+            else
+                ss->statScore =
+                  (2044 * mainHistory[us][move.raw()] + 1142 * (*contHist[0])[movedPiece][move.to_sq()]
+                   + 1020 * (*contHist[1])[movedPiece][move.to_sq()])
+                  / 1024;
+
+            // Decrease/increase reduction for moves with a good/bad history
+            r -= ss->statScore * 956 / 8192;
+
+            // In CN vs R endgames, search King/Cannon/Knight maneuvers deeper and reduce Bishop/Advisor shuffles
+            if (cnVsR && !capture)
+            {
+                if (cnVsRKeyPiece)
+                    r -= 2048;
+                else if (type_of(movedPiece) == BISHOP || type_of(movedPiece) == ADVISOR)
+                    r += 1024;
+            }
+
+            if (!capture && !is_decisive(alpha))
+                r += 3 * std::clamp(alpha - eval, -65, 92);
+
+            // Scale up reductions for expected ALL nodes
+            if (allNode)
+                r += r * 254 / (256 * depth + 255);
+
+            // When seeking a mate, reduce non-checking moves more and checking moves less
+            if (seekMate && r > 0)
+                r += (givesCheck ? -r : r) / 4;
         }
-
-        if (!capture && !is_decisive(alpha))
-            r += 3 * std::clamp(alpha - eval, -65, 92);
-
-        // Scale up reductions for expected ALL nodes
-        if (allNode)
-            r += r * 254 / (256 * depth + 255);
-
-        // When seeking a mate, reduce non-checking moves more and checking moves less
-        if (seekMate && r > 0)
-            r += (givesCheck ? -r : r) / 4;
 
         // Apply the computed LMR
         if (depth >= 2 && moveCount > 1)
@@ -2256,12 +2270,13 @@ moves_loop:  // When in check, search starts here
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
 
-            // Extend move from transposition table if we are about to dive
-            // into qsearch. Decisive score handling improves mate finding
-            // and retrograde analysis.
-            if (move == ttData.move
-                && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
-                    || ttData.depth > 1))
+            // Extend 1-move PVs and moves from transposition table if we are
+            // about to dive into qsearch. Decisive score handling improves
+            // mate finding and retrograde analysis.
+            if ((rootNode && rootDepth >= 2)
+                || (move == ttData.move
+                    && ((is_valid(ttData.value) && is_decisive(ttData.value) && ttData.depth > 0)
+                        || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
             value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
@@ -2414,8 +2429,8 @@ moves_loop:  // When in check, search starts here
     // we update the stats of searched moves.
     else if (bestMove)
     {
-        update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched, depth,
-                         ttData.move);
+        update_all_stats(pos, ss, *this, bestMove, prevSq, quietsSearched, capturesSearched,
+                         depth + (!ss->inCheck && ss->staticEval <= bestValue), ttData.move);
         if (!PvNode)
             ttMoveHistory << (bestMove == ttData.move ? 799 : -863);
     }
@@ -2451,7 +2466,9 @@ moves_loop:  // When in check, search starts here
         assert(priorCapture);
         Piece capturedPiece = pos.captured_piece();
         assert(capturedPiece != NO_PIECE);
-        captureHistory[pos.piece_on(prevSq)][prevSq][type_of(capturedPiece)] << 990;
+        captureHistory[pos.piece_on(prevSq)][prevSq][(ss - 1)->captureToAttacked]
+                      [type_of(capturedPiece)]
+          << 990;
     }
 
     if (PvNode)
@@ -2854,6 +2871,7 @@ void update_all_stats(const Position& pos,
 
     CapturePieceToHistory& captureHistory = workerThread.captureHistory;
     Piece                  movedPiece     = pos.moved_piece(bestMove);
+    const Bitboard         threats        = pos.threats_by(ALL_PIECES);
     PieceType              capturedPiece;
 
     int bonus =
@@ -2880,20 +2898,23 @@ void update_all_stats(const Position& pos,
     {
         // Increase stats for the best move in case it was a capture move
         capturedPiece = type_of(pos.piece_on(bestMove.to_sq()));
-        captureHistory[movedPiece][bestMove.to_sq()][capturedPiece] << bonus * 1469 / 1024;
+        captureHistory[movedPiece][bestMove.to_sq()][bool(threats & bestMove.to_sq())]
+                      [capturedPiece]
+          << bonus * 1469 / 1024;
     }
 
     // Extra penalty for a quiet early move that was not a TT move in
     // previous ply when it gets refuted.
-    if (prevSq != SQ_NONE && ((ss - 1)->moveCount == 1 + (ss - 1)->ttHit) && !pos.captured_piece())
+    if ((ss - 1)->moveCount == 1 + (ss - 1)->ttHit && !pos.captured_piece())
         update_continuation_histories(ss - 1, pos.piece_on(prevSq), prevSq, -malus * 620 / 1024);
 
     // Decrease stats for all non-best capture moves
-    for (Move move : capturesSearched)
+    for (const Move move : capturesSearched)
     {
         movedPiece    = pos.moved_piece(move);
         capturedPiece = type_of(pos.piece_on(move.to_sq()));
-        captureHistory[movedPiece][move.to_sq()][capturedPiece] << -malus * 1467 / 1024;
+        captureHistory[movedPiece][move.to_sq()][bool(threats & move.to_sq())][capturedPiece]
+          << -malus * 1467 / 1024;
     }
 }
 

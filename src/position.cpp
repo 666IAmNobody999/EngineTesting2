@@ -2199,7 +2199,7 @@ Value Position::sky_mutual_check(int ply) const {
 // move before it (prev = true).
 int Position::sky_check_run_limit(bool prev) const {
 
-    int id[SQUARE_NB];
+    u8 id[SQUARE_NB];
     std::memcpy(id, idBoard, sizeof(id));
     // The king squares, followed back with the moves (a king is never captured).
     Square ksq[COLOR_NB] = {king_square(WHITE), king_square(BLACK)};
