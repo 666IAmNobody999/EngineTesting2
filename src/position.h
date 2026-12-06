@@ -350,9 +350,23 @@ class Position {
     template<bool ComputeRay = true>
     void update_piece_threats(Piece pc, bool putPiece, Square s, DirtyThreats* const dts);
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
+    template<bool UpdateFilter>
+    void do_move_impl(Move                      m,
+                      StateInfo&                newSt,
+                      bool                      givesCheck,
+                      Dirties&                  dirties,
+                      const TranspositionTable* tt,
+                      const SharedHistories*    history);
+    template<bool UpdateFilter>
+    void undo_move_impl(Move m);
+    template<bool UpdateFilter>
+    void do_null_move_impl(StateInfo& newSt);
+    template<bool UpdateFilter>
+    void undo_null_move_impl();
     std::pair<Piece, int> do_move(Move m);
     void                  undo_move(Move m, Piece captured, int id = 0);
     Value                 detect_chases(int d, int ply = 0);
+    [[gnu::noinline]] Value rule_judge_detect_chases(int d, int ply);
     void                  set_sky_info(int d);
     Value                 detect_sky_cycle(int d, int ply = 0);
     bool                  sky_chase_exceeded();

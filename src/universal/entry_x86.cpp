@@ -81,6 +81,7 @@ struct CpuFeatures {
     bool avx512f;          // AVX-512 Foundation
     bool avx512vl;         // AVX-512 Vector Length extensions
     bool avx512bw;         // AVX-512 Byte and Word instructions
+    bool avx512dq;         // AVX-512 Doubleword and Quadword instructions
     bool avx512vnni;       // AVX-512 Vector Neural Network Instructions
     bool avx512ifma;       // AVX-512 Integer Fused Multiply-Add
     bool avx512vbmi;       // AVX-512 Vector Bit Manipulation Instructions
@@ -118,6 +119,7 @@ static CpuFeatures query_cpu_features() {
       .avx512f         = (bool) __builtin_cpu_supports("avx512f"),
       .avx512vl        = (bool) __builtin_cpu_supports("avx512vl"),
       .avx512bw        = (bool) __builtin_cpu_supports("avx512bw"),
+      .avx512dq        = (bool) __builtin_cpu_supports("avx512dq"),
       .avx512vnni      = (bool) __builtin_cpu_supports("avx512vnni"),
       .avx512ifma      = (bool) __builtin_cpu_supports("avx512ifma"),
       .avx512vbmi      = (bool) __builtin_cpu_supports("avx512vbmi"),
@@ -143,7 +145,7 @@ static int dispatch(const CpuFeatures& f, int argc, char* argv[]) {
     if (!f.bmi2 || has_slow_bmi2())
         return entry_x86_64_avx2(argc, argv);
 
-    if (!f.avx512f || !f.avx512vl || !f.avx512bw)
+    if (!f.avx512f || !f.avx512vl || !f.avx512bw || !f.avx512dq)
     {
         if (f.avxvnni)
             return entry_x86_64_avxvnni(argc, argv);

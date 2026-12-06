@@ -542,6 +542,7 @@ class Worker {
    private:
     bool iterative_deepening();
 
+    template<bool NeedCaptureAttacked = true>
     void do_move(Position&  pos,
                  const Move move,
                  StateInfo& st,
@@ -599,6 +600,7 @@ class Worker {
     Value attack_shape_win(Value v, const Position& pos, int ply) const;
     bool      seekMate = false;
     Value     rootDelta;
+    int       rootDeltaDiv1128 = 0;
 
     PVMoves lastIterationIdxPV;
 

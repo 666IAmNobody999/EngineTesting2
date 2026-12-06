@@ -276,19 +276,70 @@ enum class Mode {
 Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* found) {
     constexpr int ScoreMargin = 20;
 
-    std::ifstream f(file, std::ios::binary);
-    unsigned char head[HeaderSize];
-    if (!f || !f.read(reinterpret_cast<char*>(head), HeaderSize) || std::memcmp(head, "HSEK", 4)
-        || le(head + 4, 4) != 1)
-        return Move::none();
-    const u64 count = le(head + 8, 8);
+    struct FileCache {
+        std::filesystem::path path;
+        std::ifstream         stream;
+        u64                   count   = 0;
+        bool                  valid   = false;
+        bool                  missing = false;
+        TimePoint             checked = 0;
+    };
+    static FileCache cache;
 
+    const TimePoint curTime = now();
+    if (cache.path != file || (cache.missing && curTime - cache.checked >= 5000)
+        || (!cache.valid && !cache.missing))
+    {
+        cache.path    = file;
+        cache.valid   = false;
+        cache.missing = false;
+        cache.count   = 0;
+        cache.checked = curTime;
+        cache.stream.close();
+        cache.stream.clear();
+        cache.stream.open(file, std::ios::binary | std::ios::ate);
+
+        if (!cache.stream)
+        {
+            cache.missing = true;
+            return Move::none();
+        }
+        const std::streamoff fileSize = cache.stream.tellg();
+        if (fileSize < std::streamoff(HeaderSize))
+        {
+            cache.stream.close();
+            return Move::none();
+        }
+        cache.stream.seekg(0);
+        unsigned char head[HeaderSize];
+        if (!cache.stream.read(reinterpret_cast<char*>(head), HeaderSize)
+            || std::memcmp(head, "HSEK", 4) || le(head + 4, 4) != 1)
+        {
+            cache.stream.close();
+            return Move::none();
+        }
+        const u64 count    = le(head + 8, 8);
+        const u64 maxCount = u64(fileSize - std::streamoff(HeaderSize)) / RecordSize;
+        if (count > maxCount)
+        {
+            cache.stream.close();
+            return Move::none();
+        }
+        cache.count = count;
+        cache.valid = true;
+    }
+
+    if (!cache.valid)
+        return Move::none();
+
+    cache.stream.clear();
     std::vector<Entry> entries;
-    const bool         canon = canonical_mirror(pos);
-    read_moves(f, count, key_hash(pos, canon), pos, canon, entries);
+    const bool         canon  = canonical_mirror(pos);
+    const u64          hCanon = key_hash(pos, canon);
+    read_moves(cache.stream, cache.count, hCanon, pos, canon, entries);
     // A book written without the mirror rule: the other orientation as well.
-    if (const u64 other = key_hash(pos, !canon); other != key_hash(pos, canon))
-        read_moves(f, count, other, pos, !canon, entries);
+    if (const u64 other = key_hash(pos, !canon); other != hCanon)
+        read_moves(cache.stream, cache.count, other, pos, !canon, entries);
 
     const MoveList<ALL> legal(pos);
     std::vector<Entry>    ok;
@@ -354,6 +405,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     networkFile{std::nullopt, ""},
     network(numaContext, get_default_network()) {
 
+    lastFen = StartFEN;
     pos.set(StartFEN, &states->back());
 
     options.add(  //

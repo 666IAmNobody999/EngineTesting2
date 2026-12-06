@@ -117,7 +117,8 @@ Move* generate_all(const Position& pos, Move* moveList, Color us) {
     while (checkers)
         constrained |= between_bb(ksq, pop_lsb(checkers)) & pos.pieces(us);
 
-    Bitboard safeTarget = target & legal_targets(pos, pos.pieces(), pos.checkers());
+    Bitboard safeTarget =
+      Type == CAPTURES ? target : target & legal_targets(pos, pos.pieces(), pos.checkers());
 
     moveList = generate_moves<PAWN, Type>(pos, moveList, target, us, constrained, safeTarget);
     moveList = generate_moves<BISHOP, Type>(pos, moveList, target, us, constrained, safeTarget);
