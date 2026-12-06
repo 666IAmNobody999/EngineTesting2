@@ -184,8 +184,13 @@ using RootMoves = std::vector<RootMove>;
 //   HumanKiller (option only, no enum value): HUMAN_LIKE_BARE_KING until a mate
 //                 is given up once (seen on the previous move, gone now), then
 //                 HUMAN_LIKE with the normal evaluation until the next game.
-//   FORCED_DRAW : the search runs as usual with MultiPV >= 6 and the root move
-//                 whose score is closest to zero is played.
+//   FORCED_DRAW : keeps the score in the 0..DrawTargetCp (0..50 cp) band and
+//                 never plays a move scored below 0 cp. When the best move is
+//                 below 0 cp it switches to full BestMove search; otherwise if
+//                 any searched root move reaches a 0 cp repetition draw it is
+//                 played first; else when in 0..50 cp it plays a move in
+//                 0..50 cp, and when above 50 cp it plays the non-negative move
+//                 closest to 50 cp.
 enum class AttackMode {
     BEST_MOVE,
     BARE_KING,
@@ -259,8 +264,9 @@ constexpr Value PieceBonus = 500;
 // PieceBonus) is always preferred over it, while it still beats shuffling once
 // the halved NNUE surplus over Threshold has fallen below this bonus.
 constexpr Value EarlyMateBonus = 400;
-// MultiPV lines examined by Forced Draw.
-constexpr usize DrawMultiPV = 6;
+// MultiPV lines examined by Forced Draw, and its upper target bound (cp).
+constexpr usize DrawMultiPV  = 6;
+constexpr int   DrawTargetCp = 50;
 
 // Human-like: with the best move worth more than HumanMinAdvantage (normalised
 // centipawns, Elo score type units) there is a 1 in HumanChance probability of

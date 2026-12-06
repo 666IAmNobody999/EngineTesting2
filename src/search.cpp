@@ -316,8 +316,9 @@ bool Search::Worker::iterative_deepening() {
             mainThread->iterValue.fill(mainThread->bestPreviousScore);
     }
 
-    usize multiPV = usize(options["MultiPV"]);
-    Skill skill(options["Skill Level"], Skill::human_elo(options));
+    usize       multiPV     = usize(options["MultiPV"]);
+    const usize userMultiPV = multiPV;
+    Skill       skill(options["Skill Level"], Skill::human_elo(options));
 
     // When playing with strength handicap enable MultiPV search that we will
     // use behind-the-scenes to retrieve a set of possible moves.
@@ -342,13 +343,23 @@ bool Search::Worker::iterative_deepening() {
 
     multiPV = std::min(multiPV, rootMoves.size());
 
+    // Dynamic MultiPV: when the user leaves MultiPV at 1 in HumanLike* or
+    // ForcedDraw, run the normal BestMove search algorithm (Original /
+    // ImprovedMultiPV2 / ImprovedMultiPV3 based on time control) while in full
+    // strength mode (<= 150 cp for HumanLike*, < 0 cp for ForcedDraw), and
+    // switch to MultiPV 6 on iterations where extra candidates are needed.
+    const bool dynamicMultiPV =
+      userMultiPV == 1 && !skill.enabled() && rootMoves.size() > 1
+      && (Attack::human_like(attackMode) || attackMode == AttackMode::FORCED_DRAW);
+
     // Improved MultiPV 2 / 3: depth-capped, unprinted extra lines next to the main
     // line, searched by the main thread only (helper threads keep full speed).
     // SearchAlgorithm::ORIGINAL disables extra lines (pure PV1, used in engine matches).
     // While pondering, limits.ponderAlgo is used; on ponderhit it immediately narrows
     // to limits.algo for normal thinking.
     const bool canAlt =
-      multiPV == 1 && !skill.enabled() && rootMoves.size() > 1 && is_mainthread();
+      (multiPV == 1 || dynamicMultiPV) && !skill.enabled() && rootMoves.size() > 1
+      && is_mainthread();
     const bool altRotate = true;
     auto       algo_name = [](bool useAlt, SearchAlgorithm a) {
         return !useAlt                                  ? "Original"
@@ -358,19 +369,19 @@ bool Search::Worker::iterative_deepening() {
 
     const bool      initPonder = mainThread && mainThread->ponder;
     SearchAlgorithm curAlgo    = initPonder ? limits.ponderAlgo : limits.algo;
-    bool            altLine    = canAlt && curAlgo != SearchAlgorithm::ORIGINAL;
-    usize           altLines   = !altLine
-                                 ? 0
-                                 : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
-                                            rootMoves.size());
+    bool            baseAltLine = canAlt && curAlgo != SearchAlgorithm::ORIGINAL;
+    usize           altLines    = !baseAltLine
+                                  ? 0
+                                  : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
+                                             rootMoves.size());
     // Depth cap of the extra lines; beyond it they rotate over the root moves.
     Depth altCap = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
                                                                  : Improved::AltMaxDepthV2;
 
     // Tell the GUI which search is actually used for this go (not in bench).
     if (is_mainthread() && !limits.forceImproved && !limits.killerCheck)
-        sync_cout << "info string Search Algorithm: " << algo_name(altLine, curAlgo)
-                  << ((altLine || curAlgo == SearchAlgorithm::ORIGINAL) && limits.algoReason
+        sync_cout << "info string Search Algorithm: " << algo_name(baseAltLine, curAlgo)
+                  << ((baseAltLine || curAlgo == SearchAlgorithm::ORIGINAL) && limits.algoReason
                         ? std::string(" (Auto: ") + limits.algoReason
                             + (initPonder ? ", Ponder)" : ")")
                         : std::string())
@@ -378,9 +389,10 @@ bool Search::Worker::iterative_deepening() {
     for (usize k = 0; k < Improved::MaxLines; ++k)
         altScore[k] = -VALUE_INFINITE, altScoreDepth[k] = 0;
 
-    int  searchAgainCounter = 0;
-    int  failHighRecovery   = 0;
-    bool uciPvSent          = false;
+    int   searchAgainCounter = 0;
+    int   failHighRecovery   = 0;
+    bool  uciPvSent          = false;
+    usize prevLines          = 0;
 
     // Improved MultiPV 2: the time manager must judge the main line only. The
     // second line's value and nodes would otherwise look like a falling eval
@@ -425,22 +437,25 @@ bool Search::Worker::iterative_deepening() {
         // If ponderhit occurred, immediately narrow to the normal-thinking algorithm.
         if (canAlt && curAlgo != limits.algo && !mainThread->ponder)
         {
-            curAlgo  = limits.algo;
-            altLine  = curAlgo != SearchAlgorithm::ORIGINAL;
-            altLines = !altLine
-                         ? 0
-                         : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
-                                    rootMoves.size());
-            altCap   = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
-                                                                     : Improved::AltMaxDepthV2;
+            curAlgo     = limits.algo;
+            baseAltLine = curAlgo != SearchAlgorithm::ORIGINAL;
+            altLines    = !baseAltLine
+                            ? 0
+                            : std::min(curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? usize(3) : usize(2),
+                                       rootMoves.size());
+            altCap      = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
+                                                                        : Improved::AltMaxDepthV2;
             if (!limits.forceImproved && !limits.killerCheck)
-                sync_cout << "info string Search Algorithm: " << algo_name(altLine, curAlgo)
+                sync_cout << "info string Search Algorithm: " << algo_name(baseAltLine, curAlgo)
                           << " (Auto: Ponderhit)" << sync_endl;
         }
 
         // Lines searched in this iteration. Improved MultiPV 2 / 3 add one / two
-        // extra lines whose depth is capped at altCap.
-        const usize lines = altLine ? altLines : multiPV;
+        // extra lines whose depth is capped at altCap. In dynamicMultiPV mode,
+        // altLine / lines are finalised after pvIdx == 0 based on the best score.
+        bool  altLine = baseAltLine;
+        usize lines   = dynamicMultiPV ? (baseAltLine ? altLines : usize(1))
+                                       : (baseAltLine ? altLines : multiPV);
 
         // Save the last iteration's scores before the first PV line is searched and
         // all the move scores except the (new) PV are set to -VALUE_INFINITE.
@@ -448,7 +463,7 @@ bool Search::Worker::iterative_deepening() {
         {
             rootMoves[i].previousScore      = rootMoves[i].score;
             rootMoves[i].previousPV         = rootMoves[i].pv;
-            rootMoves[i].previousScoreExact = i < lines;
+            rootMoves[i].previousScoreExact = i < prevLines;
         }
 
         // Avoid_Repetition: refuse a draw by repetition only while the last
@@ -470,7 +485,7 @@ bool Search::Worker::iterative_deepening() {
         for (; lineNo < lines; ++lineNo)
         {
             // On ponderhit, skip any remaining extra lines that exceed the normal algorithm.
-            if (lineNo > 0 && canAlt && curAlgo != limits.algo && !mainThread->ponder)
+            if (lineNo > 0 && altLine && curAlgo != limits.algo && !mainThread->ponder)
             {
                 const usize normalLines =
                   limits.algo == SearchAlgorithm::ORIGINAL          ? 1
@@ -672,6 +687,45 @@ bool Search::Worker::iterative_deepening() {
             if (!(altLine && pvIdx && rootDepth > altCap))
                 std::stable_sort(rootMoves.begin() + pvFirst, rootMoves.begin() + pvIdx + 1);
 
+            // Dynamic MultiPV: after pvIdx == 0, decide whether this iteration
+            // needs full MultiPV 6 (HumanLike* > 150 cp / mate / DrawPlay, or
+            // ForcedDraw >= 0 cp) or stays in full-strength BestMove algorithm
+            // (Original / ImprovedMultiPV2 / ImprovedMultiPV3).
+            if (dynamicMultiPV && pvIdx == 0 && rootMoves[0].score != -VALUE_INFINITE)
+            {
+                bool        needMultiPV = false;
+                const Value bestS       = rootMoves[0].score;
+                if (attackMode == AttackMode::FORCED_DRAW)
+                {
+                    needMultiPV = is_win(bestS)
+                               || (!is_decisive(bestS)
+                                   && UCIEngine::to_cp_normalized(bestS, rootPos) >= 0);
+                }
+                else  // Attack::human_like(attackMode)
+                {
+                    if (is_win(bestS))
+                        needMultiPV = true;
+                    else if (!is_decisive(bestS))
+                    {
+                        const int cp = UCIEngine::to_cp_normalized(bestS, rootPos);
+                        needMultiPV  = cp > Attack::HumanMinAdvantage
+                                    || (rootPos.game_ply() >= Attack::DrawPlayMinPly
+                                        && cp >= 0 && cp <= Attack::DrawPlayMaxCp);
+                    }
+                }
+
+                if (needMultiPV)
+                {
+                    altLine = false;
+                    lines   = multiPV;
+                }
+                else
+                {
+                    altLine = baseAltLine;
+                    lines   = baseAltLine ? altLines : usize(1);
+                }
+            }
+
             // The second line of Improved MultiPV 2 is not printed: the main line is
             // output as soon as it is complete, exactly as with MultiPV 1.
             const usize lastShown = altLine ? 0 : lines - 1;
@@ -696,6 +750,8 @@ bool Search::Worker::iterative_deepening() {
             if (threads.stop)
                 break;
         }
+
+        prevLines = lines;
 
         // A rotated extra line leaves pvIdx on the move it searched
         if (lineNo == lines)
@@ -868,28 +924,141 @@ bool Search::Worker::iterative_deepening() {
 
     // Draw play: see Attack::DrawPlayMinPly. Only the main thread decides (its
     // move is the one played, thread voting is off in these modes), Skill Level
-    // already randomises, and only lines searched in this iteration that are
-    // not decisive and keep 0..DrawPlayMaxCp take part.
+    // already randomises, and only lines searched in this iteration (or with a
+    // previous-iteration score in Forced Draw) that are not decisive and keep
+    // 0..DrawPlayMaxCp take part. In Forced Draw this applies at any ply so a
+    // position already in 0..50 cp always stays in 0..50 cp.
     bool drawPlayed = false;
-    if ((Attack::human_like(attackMode) || attackMode == AttackMode::FORCED_DRAW)
-        && is_mainthread() && !skill.enabled() && rootPos.game_ply() >= Attack::DrawPlayMinPly
+
+    // Forced Draw: if any searched root move reaches a 0 cp repetition draw
+    // (either immediately or along its PV), prefer it over all other moves
+    // (favoring the shortest repetition ply). Only applies when the position is
+    // not already losing (best move >= 0 cp).
+    if (attackMode == AttackMode::FORCED_DRAW && is_mainthread() && !skill.enabled()
+        && rootMoves[0].score != -VALUE_INFINITE)
+    {
+        const Value bestScore = rootMoves[0].score;
+        const bool  notBehind =
+          is_win(bestScore)
+          || (!is_decisive(bestScore) && UCIEngine::to_cp_normalized(bestScore, rootPos) >= 0);
+
+        if (notBehind)
+        {
+            usize chosen  = rootMoves.size();
+            int   bestPly = INT_MAX;
+
+            // First check all legal root moves for an immediate 1-ply repetition
+            // draw (which may be ranked outside MultiPV when many moves are > 0 cp).
+            for (usize i = 0; i < rootMoves.size(); ++i)
+            {
+                const Move m = rootMoves[i].pv[0];
+                StateInfo  st;
+                Value      result = VALUE_NONE;
+                rootPos.do_move(m, st);
+                const bool isRepDraw = rootPos.rule_judge(result, 1) && result == VALUE_DRAW;
+                rootPos.undo_move(m);
+                if (isRepDraw)
+                {
+                    chosen  = i;
+                    bestPly = 1;
+                    break;
+                }
+            }
+
+            // Otherwise check searched MultiPV lines for a 0 cp PV leading to a
+            // repetition draw, favoring the shortest repetition ply.
+            for (usize i = 0; bestPly > 1 && i < multiPV; ++i)
+            {
+                const bool  useCur = rootMoves[i].score != -VALUE_INFINITE;
+                const Value v      = useCur ? rootMoves[i].score : rootMoves[i].previousScore;
+                if (v == -VALUE_INFINITE || is_decisive(v)
+                    || UCIEngine::to_cp_normalized(v, rootPos) != 0)
+                    continue;
+
+                const auto& linePv = useCur ? rootMoves[i].pv : rootMoves[i].previousPV;
+                if (linePv.empty())
+                    continue;
+
+                std::vector<StateInfo> states(linePv.size());
+                usize                  played = 0;
+                int                    repPly = 0;
+
+                for (; played < linePv.size(); ++played)
+                {
+                    const Move m = linePv[played];
+                    if (!m.is_ok() || !MoveList<ALL>(rootPos).contains(m))
+                        break;
+
+                    rootPos.do_move(m, states[played]);
+                    Value result = VALUE_NONE;
+                    if (rootPos.rule_judge(result, int(played + 1)) && result == VALUE_DRAW)
+                    {
+                        repPly = int(played + 1);
+                        ++played;
+                        break;
+                    }
+                }
+                while (played > 0)
+                {
+                    --played;
+                    rootPos.undo_move(linePv[played]);
+                }
+
+                if (repPly > 0 && repPly < bestPly)
+                {
+                    bestPly = repPly;
+                    chosen  = i;
+                }
+            }
+
+            if (chosen < rootMoves.size())
+            {
+                if (chosen)
+                {
+                    RootMove& rm = rootMoves[chosen];
+                    if (bestPly == 1 && rm.score == -VALUE_INFINITE)
+                    {
+                        rm.score = rm.uciScore = VALUE_DRAW;
+                        rm.pv.resize(1);
+                    }
+                    else if (rm.score == -VALUE_INFINITE)
+                        rm.score = rm.uciScore = rm.previousScore;
+                    std::swap(rootMoves[0], rm);
+                    uciPvSent = false;
+                }
+                drawPlayed = true;
+            }
+        }
+    }
+
+    if (!drawPlayed
+        && ((Attack::human_like(attackMode) && rootPos.game_ply() >= Attack::DrawPlayMinPly)
+            || attackMode == AttackMode::FORCED_DRAW)
+        && is_mainthread() && !skill.enabled()
         && rootMoves[0].score != -VALUE_INFINITE && !is_decisive(rootMoves[0].score))
     {
+        const int maxCp  = attackMode == AttackMode::FORCED_DRAW ? Attack::DrawTargetCp
+                                                                 : Attack::DrawPlayMaxCp;
         const int bestCp = UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos);
 
-        if (bestCp >= 0 && bestCp <= Attack::DrawPlayMaxCp)
+        if (bestCp >= 0 && bestCp <= maxCp)
         {
             static PRNG rng(u64(now()) | 1);
 
             std::vector<int> weight(multiPV, 0);
             int              total = 0;
 
-            for (usize i = 0; i < multiPV && rootMoves[i].score != -VALUE_INFINITE; ++i)
+            for (usize i = 0; i < multiPV; ++i)
             {
-                if (is_decisive(rootMoves[i].score))
+                const Value v =
+                  rootMoves[i].score != -VALUE_INFINITE
+                    ? rootMoves[i].score
+                    : (attackMode == AttackMode::FORCED_DRAW ? rootMoves[i].previousScore
+                                                             : -VALUE_INFINITE);
+                if (v == -VALUE_INFINITE || is_decisive(v))
                     continue;
-                const int cp = UCIEngine::to_cp_normalized(rootMoves[i].score, rootPos);
-                if (cp < 0 || cp > Attack::DrawPlayMaxCp)
+                const int cp = UCIEngine::to_cp_normalized(v, rootPos);
+                if (cp < 0 || cp > maxCp)
                     continue;
 
                 const Move m = rootMoves[i].pv[0];
@@ -916,7 +1085,10 @@ bool Search::Worker::iterative_deepening() {
 
                 if (chosen)
                 {
-                    std::swap(rootMoves[0], rootMoves[chosen]);
+                    RootMove& rm = rootMoves[chosen];
+                    if (rm.score == -VALUE_INFINITE)
+                        rm.score = rm.uciScore = rm.previousScore;
+                    std::swap(rootMoves[0], rm);
                     uciPvSent = false;  // the reported PV must match the played move
                 }
                 drawPlayed = true;
@@ -924,23 +1096,73 @@ bool Search::Worker::iterative_deepening() {
         }
     }
 
-    // Forced Draw: play the searched root move whose score is closest to zero.
-    // Only lines searched in this iteration (score != -VALUE_INFINITE) qualify,
-    // so an aborted MultiPV loop never promotes an unsearched move. Ties go to
-    // the higher score, then to the better-ranked move.
-    if (attackMode == AttackMode::FORCED_DRAW && !drawPlayed)
+    // Forced Draw:
+    // - Below 0 cp (or forced loss): play BestMove (rootMoves[0]) at full strength.
+    // - 0..DrawTargetCp (0..50 cp): already handled above, staying in 0..50 cp.
+    // - Above DrawTargetCp (> 50 cp, including forced wins): among searched root
+    //   moves scored >= 0 cp, play the one closest to DrawTargetCp (50 cp).
+    //   Never play a move scored below 0 cp; ties go to the higher score.
+    if (attackMode == AttackMode::FORCED_DRAW && !drawPlayed && !skill.enabled()
+        && rootMoves[0].score != -VALUE_INFINITE)
     {
-        usize chosen = 0;
-        for (usize i = 1; i < multiPV && rootMoves[i].score != -VALUE_INFINITE; ++i)
+        const Value bestScore = rootMoves[0].score;
+        const bool  aboveTarget =
+          is_win(bestScore)
+          || (!is_decisive(bestScore)
+              && UCIEngine::to_cp_normalized(bestScore, rootPos) > Attack::DrawTargetCp);
+
+        if (aboveTarget)
         {
-            const Value a = std::abs(rootMoves[i].score), b = std::abs(rootMoves[chosen].score);
-            if (a < b || (a == b && rootMoves[i].score > rootMoves[chosen].score))
-                chosen = i;
-        }
-        if (chosen)
-        {
-            std::swap(rootMoves[0], rootMoves[chosen]);
-            uciPvSent = false;
+            auto move_value = [&](usize i) {
+                return rootMoves[i].score != -VALUE_INFINITE ? rootMoves[i].score
+                                                             : rootMoves[i].previousScore;
+            };
+
+            usize chosen    = 0;
+            Value chosenVal = bestScore;
+            bool  chosenWin = is_win(bestScore);
+            int   chosenDist =
+              chosenWin ? INT_MAX
+                        : std::abs(UCIEngine::to_cp_normalized(bestScore, rootPos)
+                                   - Attack::DrawTargetCp);
+
+            for (usize i = 1; i < multiPV; ++i)
+            {
+                const Value v = move_value(i);
+                if (v == -VALUE_INFINITE || is_loss(v))
+                    continue;
+
+                const bool win = is_win(v);
+                if (!win)
+                {
+                    const int cp = UCIEngine::to_cp_normalized(v, rootPos);
+                    if (cp < 0)
+                        continue;
+
+                    const int dist = std::abs(cp - Attack::DrawTargetCp);
+                    if (chosenWin || dist < chosenDist || (dist == chosenDist && v > chosenVal))
+                    {
+                        chosen     = i;
+                        chosenVal  = v;
+                        chosenWin  = false;
+                        chosenDist = dist;
+                    }
+                }
+                else if (chosenWin && v < chosenVal)
+                {
+                    chosen    = i;
+                    chosenVal = v;
+                }
+            }
+
+            if (chosen)
+            {
+                RootMove& rm = rootMoves[chosen];
+                if (rm.score == -VALUE_INFINITE)
+                    rm.score = rm.uciScore = rm.previousScore;
+                std::swap(rootMoves[0], rm);
+                uciPvSent = false;
+            }
         }
     }
 
