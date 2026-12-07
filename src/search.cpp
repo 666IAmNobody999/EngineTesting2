@@ -2223,19 +2223,68 @@ moves_loop:  // When in check, search starts here
                     && pos.count<CANNON>(us) == 1 && pos.count<KNIGHT>(us) == 1
                     && pos.count<CANNON>(~us) == 0 && pos.count<KNIGHT>(~us) == 0;
 
+    Move cnVsRDeferred[4];
+    int  cnVsRDeferredCnt       = 0;
+    int  cnVsRDeferredIdx       = 0;
+    bool searchingCnVsRDeferred = false;
+
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
-    while ((move = mp.next_move()) != Move::none())
+    while (true)
     {
+        if (!searchingCnVsRDeferred)
+        {
+            move = mp.next_move();
+            if (move == Move::none())
+            {
+                // Only fall back to deferred CN-vs-R defended-Rook trades if no
+                // non-losing alternative was found (prevents fake mate scores or
+                // missing a saving trade when all other moves lose).
+                if (cnVsRDeferredCnt > 0 && (bestValue == -VALUE_INFINITE || is_loss(bestValue)))
+                {
+                    searchingCnVsRDeferred = true;
+                    move                   = cnVsRDeferred[cnVsRDeferredIdx++];
+                }
+                else
+                    break;
+            }
+        }
+        else if (cnVsRDeferredIdx < cnVsRDeferredCnt)
+            move = cnVsRDeferred[cnVsRDeferredIdx++];
+        else
+            break;
+
         assert(move.is_ok());
 
-        if (move == excludedMove)
-            continue;
+        if (!searchingCnVsRDeferred)
+        {
+            if (move == excludedMove)
+                continue;
 
-        // At root obey the "searchmoves" option and skip moves not listed in Root Move List.
-        // In MultiPV mode we also skip PV moves that have been already searched.
-        if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
+            // At root obey the "searchmoves" option and skip moves not listed in Root Move List.
+            // In MultiPV mode we also skip PV moves that have been already searched.
+            if (rootNode && !std::count(rootMoves.begin() + pvIdx, rootMoves.begin() + pvLast, move))
+                continue;
+        }
+
+        extension  = 0;
+        capture    = pos.capture(move);
+        movedPiece = pos.moved_piece(move);
+        givesCheck = pos.gives_check(move);
+
+        // In CN vs R endgames, defer trading Cannon/Knight for a defended Rook.
+        // Never defer checks; deferred trades are only searched as a fallback
+        // if every other legal move loses or no other legal move exists.
+        if (cnVsR && !searchingCnVsRDeferred && !ss->inCheck && !givesCheck
+            && (!rootNode || rootMoves.size() > 1) && capture
+            && type_of(pos.piece_on(move.to_sq())) == ROOK
+            && (type_of(movedPiece) == CANNON || type_of(movedPiece) == KNIGHT)
+            && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
+        {
+            if (cnVsRDeferredCnt < 4)
+                cnVsRDeferred[cnVsRDeferredCnt++] = move;
             continue;
+        }
 
         ss->moveCount = ++moveCount;
 
@@ -2245,21 +2294,6 @@ moves_loop:  // When in check, search starts here
         }
         if (PvNode)
             (ss + 1)->pv = nullptr;
-
-        extension  = 0;
-        capture    = pos.capture(move);
-        movedPiece = pos.moved_piece(move);
-        givesCheck = pos.gives_check(move);
-
-        // In CN vs R endgames, avoid trading Cannon/Knight for a defended Rook.
-        // Never prune checks, losing positions, or before at least one legal move is searched
-        // (!is_loss(bestValue) guarantees bestValue > -VALUE_INFINITE).
-        if (cnVsR && !ss->inCheck && !givesCheck && !is_loss(bestValue)
-            && (!rootNode || rootMoves.size() > 1) && capture
-            && type_of(pos.piece_on(move.to_sq())) == ROOK
-            && (type_of(movedPiece) == CANNON || type_of(movedPiece) == KNIGHT)
-            && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
-            continue;
 
         // Calculate new depth for this move
         newDepth = depth - 1;
