@@ -183,7 +183,8 @@ using RootMoves = std::vector<RootMove>;
 //                 the Bare King shaped scores.
 //   HumanKiller (option only, no enum value): HUMAN_LIKE_BARE_KING until a mate
 //                 is given up once (seen on the previous move, gone now), then
-//                 HUMAN_LIKE with the normal evaluation until the next game.
+//                 BEST_MOVE (no PV6, full time-based Original / ImprovedMultiPV2 /
+//                 ImprovedMultiPV3 selection) until the next game.
 //   FORCED_DRAW : keeps the score in the 0..DrawTargetCp (0..50 cp) band and
 //                 never plays a move scored below 0 cp. When the best move is
 //                 below 0 cp it switches to full BestMove search; otherwise if
@@ -305,8 +306,9 @@ constexpr int DrawPlayCaptureWeight = 2;
 
 // Reads the "Attack Mode" combo option.
 // HumanKiller: Human-like Bare King until a mate has been missed once in this
-// game (set by the engine, see Engine::killer_check_run), then Human-like with the
-// normal evaluation (mates played at full strength) until the next game.
+// game (set by the engine, see Engine::killer_check_run), then full BestMove
+// (no PV6, time-based Original / ImprovedMultiPV2 / ImprovedMultiPV3) until
+// the next game.
 inline std::atomic<bool> killerFull{false};
 constexpr TimePoint KillerCheckMs = 1000;  // mate check per move at most
 // Hash of the HumanKiller mate check (allocated on its first use).

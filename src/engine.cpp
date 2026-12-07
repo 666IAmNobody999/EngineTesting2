@@ -854,8 +854,9 @@ void Engine::killer_check_run(Search::LimitsType limits) {
 
     // HumanKiller mate check: a short normal search (no Bare King shaping) of
     // the root. A mate for us seen on the previous move of this game but no more
-    // now means that it was given up (for material): from now on the mode plays
-    // Human-like with the normal evaluation, mates at full strength.
+    // now means that it was given up (for material): from now on the mode
+    // switches to full BestMove (no PV6, automatic Original / ImprovedMultiPV2 /
+    // ImprovedMultiPV3 based on time control).
     bool checkStopped = false;
     {
         Position     p;
@@ -894,7 +895,7 @@ void Engine::killer_check_run(Search::LimitsType limits) {
             {
                 Search::Attack::killerFull = true;
                 tt.clear(threads);  // no Bare King values left in the hash
-                sync_cout << "info string HumanKiller: a mate was missed, mates at full strength now"
+                sync_cout << "info string HumanKiller: a mate was missed, switched to BestMove mode"
                           << sync_endl;
             }
             killerPrevMate = mate, killerPrevKey = pos.state()->key;
