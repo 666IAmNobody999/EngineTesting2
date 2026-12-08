@@ -2375,8 +2375,18 @@ moves_loop:  // When in check, search starts here
           && bool(Attacks::PseudoAttacks[KING][ccThemK] & move.to_sq())
           && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 2;
 
+        // In CC vs C endgames, a quiet cannon move onto the enemy king's file that
+        // forms a checking double cannon (the set-up for the sacrifice) is also kept
+        // out of LMR / shallow pruning so the follow-up sacrifice line is not missed.
+        const bool ccVsCSetup =
+          ccVsC && !capture && givesCheck && type_of(movedPiece) == CANNON
+          && file_of(move.from_sq()) != file_of(ccThemK)
+          && file_of(move.to_sq()) == file_of(ccThemK)
+          && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 1;
+        const bool ccVsCKey = ccVsCSac || ccVsCSetup;
+
         if (!rootNode && pos.major_material(us) && !is_loss(bestValue) && !cnVsRKeyPiece
-            && !ccVsCSac && !ss->ccSacPly)
+            && !ccVsCKey && !ss->ccSacPly)
         {
             // Skip quiet moves if movecount exceeds our threshold
             if (!ccVsC && moveCount >= (3 + depth * depth) / (2 - improving))
@@ -2595,15 +2605,16 @@ moves_loop:  // When in check, search starts here
             if (seekMate && r > 0)
                 r += (givesCheck ? -r : r) / 4;
 
-            // In CC vs C endgames, do not reduce a quiet cannon sacrifice adjacent to the enemy king.
-            if (ccVsCSac)
+            // In CC vs C endgames, do not reduce the double-cannon set-up check or the
+            // quiet cannon sacrifice adjacent to the enemy king.
+            if (ccVsCKey)
                 r = 0;
         }
 
-        (ss + 1)->ccSacPly = ccVsCSac ? 8 : (ss->ccSacPly ? ss->ccSacPly - 1 : 0);
+        (ss + 1)->ccSacPly = ccVsCSac ? 16 : (ss->ccSacPly ? ss->ccSacPly - 1 : 0);
 
         // Apply the computed LMR
-        if (depth >= 2 && moveCount > 1 && !ccVsCSac)
+        if (depth >= 2 && moveCount > 1 && !ccVsCKey)
         {
             // In general we want to cap the LMR depth search at newDepth, but when
             // reduction is negative, we allow this move a limited search extension
@@ -2636,7 +2647,7 @@ moves_loop:  // When in check, search starts here
         }
 
         // Step 19. Full-depth search when LMR is skipped
-        else if (!PvNode || (moveCount > 1 && !ccVsCSac))
+        else if (!PvNode || (moveCount > 1 && !ccVsCKey))
         {
             // Increase reduction if ttMove is not present
             if (!ttData.move)
@@ -2644,7 +2655,7 @@ moves_loop:  // When in check, search starts here
 
             // If expected reduction is high, we reduce search depth here
             value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
-                                   ccVsCSac ? newDepth
+                                   ccVsCKey ? newDepth
                                             : newDepth - (r > 3141) - (r > 4874 && newDepth > 2),
                                    !cutNode);
         }
@@ -2652,7 +2663,7 @@ moves_loop:  // When in check, search starts here
         // Step 20. For PV nodes only, do a full PV search on the first move
         // or after a fail high, otherwise let the parent node fail low with
         // value <= alpha and try another move.
-        if (PvNode && (moveCount == 1 || ccVsCSac || value > alpha))
+        if (PvNode && (moveCount == 1 || ccVsCKey || value > alpha))
         {
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
@@ -2666,7 +2677,7 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
-            value = (ss->ply <= 2 && ccVsCSac)
+            value = (ss->ply <= 2 && ccVsCKey)
                     ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
                     : -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
         }
