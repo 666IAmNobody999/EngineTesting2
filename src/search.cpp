@@ -2058,8 +2058,8 @@ Value Search::Worker::search(
 
     // Step 6. At non-PV nodes we check for an early TT cutoff. Note that we
     //         always check the validity of the TT value because of access races.
-    if (!PvNode && !excludedMove && is_valid(ttData.value)
-        && ttData.depth > depth - (ttData.value <= beta))
+    if (!PvNode && !excludedMove && (!ss->ccSacPly || is_decisive(ttData.value))
+        && is_valid(ttData.value) && ttData.depth > depth - (ttData.value <= beta))
     {
         // Case A: TT entry can produce a cutoff
         if ((ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER))
@@ -2367,10 +2367,13 @@ moves_loop:  // When in check, search starts here
           && (type_of(movedPiece) == KING || type_of(movedPiece) == CANNON
               || type_of(movedPiece) == KNIGHT);
 
-        // In CC vs C endgames, exempt a quiet cannon sacrifice placed orthogonally
-        // adjacent to the enemy king from SEE/futility pruning and LMR.
-        const bool ccVsCSac = ccVsC && !capture && type_of(movedPiece) == CANNON
-                           && bool(Attacks::PseudoAttacks[KING][ccThemK] & move.to_sq());
+        // In CC vs C endgames, exempt a quiet double-cannon-on-king-file sacrifice placed
+        // orthogonally adjacent to the enemy king from SEE/futility pruning and LMR.
+        const bool ccVsCSac =
+          ccVsC && !capture && type_of(movedPiece) == CANNON
+          && file_of(move.from_sq()) == file_of(ccThemK)
+          && bool(Attacks::PseudoAttacks[KING][ccThemK] & move.to_sq())
+          && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 2;
 
         if (!rootNode && pos.major_material(us) && !is_loss(bestValue) && !cnVsRKeyPiece
             && !ccVsCSac && !ss->ccSacPly)
@@ -2663,7 +2666,7 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
-            value = (rootNode && ccVsCSac)
+            value = (ss->ply <= 2 && ccVsCSac)
                     ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
                     : -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
         }
