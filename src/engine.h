@@ -127,11 +127,7 @@ class Engine {
     void avoid_sixty_move_draw(Search::LimitsType& limits);
     void choose_search_algorithm(Search::LimitsType& limits);
     void new_game_state();
-    void killer_check_run(Search::LimitsType limits);
-    bool killer_check_needed(const Search::LimitsType& limits);
-    bool from_game(Key k, int plies, bool exact) const;
     std::filesystem::path knowledge_path() const;
-    void killer_check_join();
     const std::filesystem::path binaryDirectory;
 
     NumaReplicationContext numaContext;
@@ -142,7 +138,6 @@ class Engine {
     OptionsMap                                        options;
     ThreadPool                                        threads;
     TranspositionTable                                tt;
-    TranspositionTable                                killerTT;  // HumanKiller mate check
     Eval::NNUE::EvalFile                              networkFile;
     LazyNumaReplicatedSystemWide<Eval::NNUE::Network> network;
 
@@ -156,24 +151,10 @@ class Engine {
     bool      sixtyFastGame = false;  // 0-1 s per move, 1 min + 0 game or analysis
     int       gameLastPly  = -1;
 
-    // HumanKiller mate check thread state
-    std::thread kpThread;          // checks for a mate, then starts the real search
-    std::mutex  kpMutex;
-    bool        kpProbing   = false;  // the real search has not started yet
-    bool        kpAbort     = false;  // stop / position received while checking
-    bool        kpPonderhit = false;  // ponderhit received while checking
-    TimePoint   kpPonderhitTime = 0;
-    bool        kpPrevValid = false;  // side to move of the previous search
-    Color       kpPrevUs    = WHITE;
-    Key         kpPrevKey   = 0;      // root of the previous search
     // Last position passed to set_position(), so toggling Attack Mode = IronPawn
     // mid-game immediately recomputes the iron pawn state without waiting for a new position.
     std::string              lastFen;
     std::vector<std::string> lastMoves;
-
-    // HumanKiller: the mate check of the previous move saw a mate for us
-    bool   killerPrevMate = false;
-    Key    killerPrevKey  = 0;
 };
 
 }  // namespace Stockfish

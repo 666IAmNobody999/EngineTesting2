@@ -452,7 +452,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw var IronPawn",
              "BestMove",
              [this](const Option& o) {
-                 Search::Attack::killerFull = false, killerPrevMate = false;
+                 Search::Attack::killerFull = false;
                  const bool newIron = (o == "IronPawn");
                  if (newIron != RuleConfig::ironPawnMode)
                  {
@@ -676,7 +676,6 @@ std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth 
 
 void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
-    killer_check_join();
     verify_network();
 
     std::string auth_msg;
@@ -739,18 +738,6 @@ void Engine::go(Search::LimitsType& limits) {
             limits.nodes = n;
     }
 
-    if (killer_check_needed(limits))
-    {
-        {
-            std::lock_guard<std::mutex> lk(kpMutex);
-            kpProbing = true, kpAbort = kpPonderhit = false;
-        }
-        kpThread = std::thread([this, limits]() { killer_check_run(limits); });
-        return;
-    }
-
-    kpPrevValid = !limits.forceImproved, kpPrevUs = pos.side_to_move();
-    kpPrevKey   = pos.state()->key;
     threads.start_thinking(pos, states, limits);
 }
 
@@ -761,173 +748,6 @@ std::filesystem::path Engine::knowledge_path() const {
     std::error_code ec;
     const auto      beside = binaryDirectory / p;
     return std::filesystem::exists(beside, ec) ? beside : p;
-}
-
-// `k` is the root of an earlier search of this game: the same position or one
-// played before it (at most `plies` back, exactly when `exact`).
-bool Engine::from_game(Key k, int plies, bool exact) const {
-    const StateInfo* st = pos.state();
-    for (int i = 0; st && i <= plies; ++i, st = st->previous)
-        if ((!exact || i == plies) && st->key == k)
-            return true;
-    return false;
-}
-
-// HumanKiller, still in its Bare King part: a short normal search checks for a
-// mate before the real search, when the previous move (this game, same side)
-// either had a mate or was clearly winning (Bare King shaping on). No check in
-// any other mode, with a strength handicap or a depth / nodes / mate limit.
-bool Engine::killer_check_needed(const Search::LimitsType& limits) {
-    if (options["Attack Mode"] != "HumanKiller" || Search::Attack::killerFull
-        || limits.forceImproved || !limits.searchmoves.empty() || !limits.banmoves.empty()
-        || limits.sixtyGuard
-        || limits.depth || limits.nodes || limits.mate || !states.get())
-        return false;
-    if (int(options["Skill Level"]) < 20 || Search::Skill::human_elo(options))
-        return false;
-    if (killerPrevMate && from_game(killerPrevKey, 2, true))
-        return true;
-    if (!kpPrevValid || kpPrevUs != pos.side_to_move() || !from_game(kpPrevKey, 2, true))
-        return false;
-    const Value prev = threads.main_manager()->bestPreviousScore;
-    return prev != VALUE_INFINITE && !is_loss(prev)
-        && (is_win(prev) || prev >= Search::Attack::Threshold);
-}
-
-void Engine::killer_check_join() {
-    if (kpThread.joinable() && kpThread.get_id() != std::this_thread::get_id())
-        kpThread.join();
-}
-
-// Runs on its own thread so that the UCI loop stays responsive: runs a short
-// normal search (no Bare King shaping) for HumanKiller mate detection, then
-// starts the real search.
-void Engine::killer_check_run(Search::LimitsType limits) {
-    using namespace std::chrono_literals;
-
-    const Color us       = pos.side_to_move();
-    auto        fromGame = [&](Key k, int plies, bool exact) { return from_game(k, plies, exact); };
-    const bool  analysis = limits.infinite
-                        || (!limits.use_time_management() && !limits.movetime && !limits.depth
-                            && !limits.nodes && !limits.mate);
-
-    const TimePoint budget = limits.movetime ? limits.movetime / 3
-                           : limits.use_time_management()
-                             ? limits.time[us] / 60 + limits.inc[us] / 2
-                             : 0;
-
-    // Silence the check search and keep what the time management learnt from the game.
-    const auto        savedUpdates = updateContext;
-    std::atomic<bool> done{false};
-    std::atomic<bool> probeMate{false};
-    updateContext.onUpdateNoMoves = [](const InfoShort&) {};
-    updateContext.onUpdateFull    = [&](const InfoFull& i) {
-        if (i.multiPV != 1 || !i.bound.empty())
-            return;
-        if (i.score.is<Score::Mate>() && i.score.get<Score::Mate>().plies > 0)
-            probeMate = true;
-    };
-    updateContext.onIter     = [](const InfoIter&) {};
-    updateContext.onStart    = [] {};
-    updateContext.onBestmove = [&](std::string_view, std::string_view) { done = true; };
-    auto*        mm        = threads.main_manager();
-    const auto   iterValue = mm->iterValue;
-    const double ptr = mm->previousTimeReduction, ota = mm->originalTimeAdjust;
-    const Value  bps = mm->bestPreviousScore, bpas = mm->bestPreviousAverageScore;
-    const int    hm = mm->humanMissed, hmp = mm->humanMatePly;
-
-    auto ownLeft = [&]() -> TimePoint {
-        std::lock_guard<std::mutex> lk(kpMutex);
-        if (analysis || (limits.ponderMode && !kpPonderhit))
-            return -1;
-        const TimePoint from = limits.ponderMode ? kpPonderhitTime : limits.startTime;
-        return std::max(TimePoint(0), budget - (now() - from));
-    };
-    auto aborted = [&] {
-        {
-            std::lock_guard<std::mutex> lk(kpMutex);
-            if (kpAbort)
-                return true;
-        }
-        return ownLeft() == 0;
-    };
-
-    // HumanKiller mate check: a short normal search (no Bare King shaping) of
-    // the root. A mate for us seen on the previous move of this game but no more
-    // now means that it was given up (for material): from now on the mode
-    // switches to full BestMove (no PV6, automatic Original / ImprovedMultiPV2 /
-    // ImprovedMultiPV3 based on time control).
-    bool checkStopped = false;
-    {
-        Position     p;
-        StateListPtr st(new std::deque<StateInfo>(1));
-        p.set(pos.fen(), &st->back());
-        Search::LimitsType pl;
-        pl.startTime   = now();
-        pl.algo        = Search::SearchAlgorithm::IMPROVED_MULTIPV2;
-        pl.ponderAlgo  = Search::SearchAlgorithm::IMPROVED_MULTIPV2;
-        pl.algoReason  = nullptr;
-        pl.killerCheck = true;
-        const TimePoint own = ownLeft();
-        pl.movetime = own < 0 ? Search::Attack::KillerCheckMs
-                              : std::clamp(own / 10, TimePoint(50), Search::Attack::KillerCheckMs);
-        done = false, probeMate = false;
-        // Its own hash: the normal (unshaped) values of the check and the Bare
-        // King values of the game search never mix.
-        if (!killerTT.allocated())
-            killerTT.resize(Search::Attack::KillerHashMB, threads);
-        tt.swap(killerTT);
-        threads.start_thinking(p, st, pl);
-        while (!done)
-        {
-            std::this_thread::sleep_for(2ms);
-            if (!checkStopped && aborted())
-                threads.stop = checkStopped = true;
-            else if (probeMate)
-                threads.stop = true;
-        }
-        threads.main_thread()->wait_for_search_finished();
-        tt.swap(killerTT);
-        if (!checkStopped)
-        {
-            const bool mate = is_win(threads.main_thread()->worker->best_root_score());
-            if (!mate && killerPrevMate && fromGame(killerPrevKey, 2, true))
-            {
-                Search::Attack::killerFull = true;
-                tt.clear(threads);  // no Bare King values left in the hash
-                sync_cout << "info string HumanKiller: a mate was missed, switched to BestMove mode"
-                          << sync_endl;
-            }
-            killerPrevMate = mate, killerPrevKey = pos.state()->key;
-        }
-    }
-
-    mm->iterValue                = iterValue;
-    mm->previousTimeReduction    = ptr;
-    mm->originalTimeAdjust       = ota;
-    mm->bestPreviousScore        = bps;
-    mm->bestPreviousAverageScore = bpas;
-    mm->humanMissed = hm, mm->humanMatePly = hmp;
-    updateContext = savedUpdates;
-
-    std::lock_guard<std::mutex> lk(kpMutex);
-    if (kpAbort)
-    {
-        // stop while checking: a short search for the bestmove (depth 1 when the
-        // GUI only stops pondering, 0.5 s otherwise)
-        const bool ponderStop = limits.ponderMode && !kpPonderhit;
-        limits.infinite = 0, limits.ponderMode = false;
-        limits.time[WHITE] = limits.time[BLACK] = 0;
-        limits.movetime = ponderStop ? 0 : 500, limits.depth = ponderStop ? 1 : 0;
-        limits.startTime = now();
-    }
-    else if (limits.ponderMode && kpPonderhit)
-        limits.ponderMode = false, limits.startTime = kpPonderhitTime;
-    else if (limits.ponderMode)
-        limits.startTime = now();
-    kpProbing   = false;
-    kpPrevValid = true, kpPrevUs = us, kpPrevKey = pos.state()->key;
-    threads.start_thinking(pos, states, limits);
 }
 
 // Search Algorithm (no UCI option), chosen automatically for every go:
@@ -1045,9 +865,7 @@ void Engine::choose_search_algorithm(Search::LimitsType& limits) {
 }
 
 void Engine::new_game_state() {
-    kpPrevValid  = false;
-    Search::Attack::killerFull = false;  // HumanKiller: Bare King again
-    killerPrevMate             = false;
+    Search::Attack::killerFull = false;  // HumanKiller: HumanLike again
     gameBaseTime = 0;
     gamePonder   = false;
     gameLastPly  = -1;
@@ -1144,11 +962,7 @@ void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
     limits.sixtyGuard = !limits.searchmoves.empty();
 }
 
-void Engine::stop() {
-    std::lock_guard<std::mutex> lk(kpMutex);
-    kpAbort      = kpProbing;
-    threads.stop = true;
-}
+void Engine::stop() { threads.stop = true; }
 
 // Windows: other processes whose name contains "pikafish", "pika", "fish",
 // "cyclone" or "bugchess" (same user, not this executable) get CPU priority
@@ -1167,8 +981,6 @@ void Engine::search_clear() {
     idle_other_pikafish();
 
     tt.clear(threads);
-    if (killerTT.allocated())
-        killerTT.clear(threads);
     threads.clear();
 }
 
@@ -1195,7 +1007,6 @@ void Engine::set_on_verify_network(std::function<void(std::string_view)>&& f) {
 }
 
 void Engine::wait_for_search_finished() {
-    killer_check_join();
     threads.main_thread()->wait_for_search_finished();
 }
 
@@ -1203,14 +1014,6 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
                                                      const std::vector<std::string>& moves) {
     if (!HuanShen::LicenseGuard::ok())
         HWIDLock::is_authorized(std::string(options["License Key"]), nullptr, false);
-    if (kpThread.joinable())  // HumanKiller mate check still running: give up (as for stop)
-    {
-        {
-            std::lock_guard<std::mutex> lk(kpMutex);
-            kpAbort = kpProbing;
-        }
-        killer_check_join();
-    }
     // Drop the old state and create a new one
     lastFen   = fen;
     lastMoves = moves;
@@ -1264,7 +1067,6 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 }
 
 void Engine::resize_threads() {
-    killer_check_join();
     threads.wait_for_search_finished();
     threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
                 updateContext);
@@ -1279,13 +1081,7 @@ void Engine::set_tt_size(usize mb) {
     tt.resize(mb, threads);
 }
 
-void Engine::set_ponderhit(bool b) {
-    std::lock_guard<std::mutex> lk(kpMutex);
-    if (kpProbing)
-        kpPonderhit = !b, kpPonderhitTime = now();
-    else
-        threads.main_manager()->ponder = b;
-}
+void Engine::set_ponderhit(bool b) { threads.main_manager()->ponder = b; }
 
 // network related
 

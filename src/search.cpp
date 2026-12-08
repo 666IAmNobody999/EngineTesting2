@@ -255,9 +255,8 @@ void Search::Worker::start_searching() {
     // thread has already swapped its chosen move into rootMoves[0]; thread
     // voting would undo that.
     // After an Avoid_Sixty_Move_Draw tier change a helper may still hold the old tier.
-    const AttackMode mode = limits.killerCheck ? AttackMode::BEST_MOVE : Attack::parse(options);
-    if (!limits.depth && !skill.enabled() && mode != AttackMode::FORCED_DRAW
-        && !Attack::human_like(mode) && !sixtyTier)
+    if (!limits.depth && !skill.enabled() && attackMode != AttackMode::FORCED_DRAW
+        && !Attack::human_like(attackMode) && !sixtyTier)
         bestThread = threads.get_best_thread()->worker.get();
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
@@ -338,7 +337,7 @@ bool Search::Worker::iterative_deepening() {
         multiPV = std::max(multiPV, skill.elo ? Skill::human_multipv(skill.elo) : usize(4));
 
     rootColor   = rootPos.side_to_move();
-    attackMode  = limits.killerCheck ? AttackMode::BEST_MOVE : Attack::parse(options);
+    attackMode  = Attack::parse(options);
     evalShaping = Attack::bare_king(attackMode);
     // Forced Draw looks for draws on purpose, so it keeps repetitions.
     // The other modes avoid a repetition only while clearly better (see below).
@@ -391,7 +390,7 @@ bool Search::Worker::iterative_deepening() {
                                                                  : Improved::AltMaxDepthV2;
 
     // Tell the GUI which search is actually used for this go (not in bench).
-    if (is_mainthread() && !limits.forceImproved && !limits.killerCheck)
+    if (is_mainthread() && !limits.forceImproved)
         sync_cout << "info string Search Algorithm: " << algo_name(baseAltLine, curAlgo)
                   << ((baseAltLine || curAlgo == SearchAlgorithm::ORIGINAL) && limits.algoReason
                         ? std::string(" (Auto: ") + limits.algoReason
@@ -457,7 +456,7 @@ bool Search::Worker::iterative_deepening() {
                                        rootMoves.size());
             altCap      = curAlgo == SearchAlgorithm::IMPROVED_MULTIPV3 ? Improved::AltMaxDepthV3
                                                                         : Improved::AltMaxDepthV2;
-            if (!limits.forceImproved && !limits.killerCheck)
+            if (!limits.forceImproved)
                 sync_cout << "info string Search Algorithm: " << algo_name(baseAltLine, curAlgo)
                           << " (Auto: Ponderhit)" << sync_endl;
         }
@@ -1213,6 +1212,7 @@ bool Search::Worker::iterative_deepening() {
     // two plies played since (the mating line chosen then is still available).
     // In the Bare King modes mates against a defended king are shaped into
     // non-mate scores, so only real mate scores are randomised.
+    bool killerMissedNow = false;
     if (Attack::human_like(attackMode) && is_mainthread() && !skill.enabled())
     {
         int& lastMate = main_manager()->humanMatePly;
@@ -1226,34 +1226,80 @@ bool Search::Worker::iterative_deepening() {
         const Value best = mate_score(rootMoves[0]);
         if (best != -VALUE_INFINITE && is_win(best))
         {
-            static PRNG rng(u64(now()) | 1);
-
-            const int bestPly = VALUE_MATE - best;
-            const int limit   = lastMate > 0 ? std::max(lastMate - 2, bestPly) : MAX_PLY;
-
-            usize cand[MAX_MOVES];
-            usize n = 0;
-            for (usize i = 0; i < multiPV; ++i)
+            // HumanKiller: when a forced mate is found, intentionally miss it once
+            // by picking the first non-mate PV candidate that still holds a safe
+            // advantage (>= KillerMinSafeCp), then switch to full BestMove from
+            // the next move onward.
+            if (options["Attack Mode"] == "HumanKiller" && !Attack::killerFull
+                && !(mainThread && mainThread->ponder) && !limits.forceImproved)
             {
-                const Value v = mate_score(rootMoves[i]);
-                if (v != -VALUE_INFINITE && is_win(v) && VALUE_MATE - v <= limit)
-                    cand[n++] = i;
+                usize chosen   = 0;
+                int   chosenCp = 0;
+                for (usize i = 1; i < multiPV; ++i)
+                {
+                    const Value v = mate_score(rootMoves[i]);
+                    if (v == -VALUE_INFINITE || is_decisive(v))
+                        continue;
+                    const int cp = UCIEngine::to_cp_normalized(v, rootPos);
+                    if (cp >= Attack::KillerMinSafeCp)
+                    {
+                        chosen   = i;
+                        chosenCp = cp;
+                        break;
+                    }
+                }
+                if (chosen)
+                {
+                    RootMove& rm = rootMoves[chosen];
+                    if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                    {
+                        rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
+                    std::swap(rootMoves[0], rm);
+                    uciPvSent          = false;
+                    lastMate           = 0;
+                    Attack::killerFull = true;
+                    killerMissedNow    = true;
+                    sync_cout << "info string HumanKiller: intentionally missed mate (chose PV "
+                              << (chosen + 1) << ", " << chosenCp
+                              << " cp), switched to BestMove mode" << sync_endl;
+                }
             }
 
-            const usize chosen = n > 1 ? cand[rng.rand<u64>() % n] : 0;
-            RootMove&   rm     = rootMoves[chosen];
-            lastMate           = VALUE_MATE - mate_score(rm);
-            if (chosen)
+            if (!killerMissedNow)
             {
-                if (rm.score == -VALUE_INFINITE || rm.inexactUpper)  // keep a real score for the next move
+                static PRNG rng(u64(now()) | 1);
+
+                const int bestPly = VALUE_MATE - best;
+                const int limit   = lastMate > 0 ? std::max(lastMate - 2, bestPly) : MAX_PLY;
+
+                usize cand[MAX_MOVES];
+                usize n = 0;
+                for (usize i = 0; i < multiPV; ++i)
                 {
-                    rm.score = rm.uciScore = rm.previousScore;
-                    if (!rm.previousPV.empty())
-                        rm.pv = rm.previousPV;
-                    rm.unset_inexact();
+                    const Value v = mate_score(rootMoves[i]);
+                    if (v != -VALUE_INFINITE && is_win(v) && VALUE_MATE - v <= limit)
+                        cand[n++] = i;
                 }
-                std::swap(rootMoves[0], rm);
-                uciPvSent = false;
+
+                const usize chosen = n > 1 ? cand[rng.rand<u64>() % n] : 0;
+                RootMove&   rm     = rootMoves[chosen];
+                lastMate           = VALUE_MATE - mate_score(rm);
+                if (chosen)
+                {
+                    if (rm.score == -VALUE_INFINITE || rm.inexactUpper)  // keep a real score for the next move
+                    {
+                        rm.score = rm.uciScore = rm.previousScore;
+                        if (!rm.previousPV.empty())
+                            rm.pv = rm.previousPV;
+                        rm.unset_inexact();
+                    }
+                    std::swap(rootMoves[0], rm);
+                    uciPvSent = false;
+                }
             }
         }
         else
@@ -1268,7 +1314,7 @@ bool Search::Worker::iterative_deepening() {
     // randomises, so nothing is done when it is enabled, and decisive (mate)
     // scores never take part. The chosen move is still at least a draw, as the
     // drop never exceeds the advantage.
-    if (Attack::human_like(attackMode) && is_mainthread() && !skill.enabled()
+    if (Attack::human_like(attackMode) && !killerMissedNow && is_mainthread() && !skill.enabled()
         && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
         && !is_decisive(rootMoves[0].score))
     {
@@ -3095,7 +3141,7 @@ AttackMode Search::Attack::parse(const OptionsMap& options) {
          : o == "HumanLike"         ? AttackMode::HUMAN_LIKE
          : o == "HumanLikeBareKing" ? AttackMode::HUMAN_LIKE_BARE_KING
          : o == "HumanKiller"       ? (killerFull ? AttackMode::BEST_MOVE
-                                                  : AttackMode::HUMAN_LIKE_BARE_KING)
+                                                  : AttackMode::HUMAN_LIKE)
          : o == "ForcedDraw"        ? AttackMode::FORCED_DRAW
          : o == "IronPawn"          ? AttackMode::IRON_PAWN
                                     : AttackMode::BEST_MOVE;

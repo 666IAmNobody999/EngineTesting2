@@ -181,10 +181,11 @@ using RootMoves = std::vector<RootMove>;
 //                 used against a bare king.
 //   HUMAN_LIKE_BARE_KING : both of the above; the Human-like choice is made on
 //                 the Bare King shaped scores.
-//   HumanKiller (option only, no enum value): HUMAN_LIKE_BARE_KING until a mate
-//                 is given up once (seen on the previous move, gone now), then
-//                 BEST_MOVE (no PV6, full time-based Original / ImprovedMultiPV2 /
-//                 ImprovedMultiPV3 selection) until the next game.
+//   HumanKiller (option only, no enum value): HUMAN_LIKE until a forced mate is
+//                 found and intentionally missed once (choosing the first non-mate
+//                 PV move with score >= KillerMinSafeCp), then BEST_MOVE (no PV6,
+//                 full time-based Original / ImprovedMultiPV2 / ImprovedMultiPV3
+//                 selection) until the next game.
 //   FORCED_DRAW : keeps the score in the 0..DrawTargetCp (0..50 cp) band and
 //                 never plays a move scored below 0 cp. When the best move is
 //                 below 0 cp it switches to full BestMove search; otherwise if
@@ -305,14 +306,12 @@ constexpr int DrawPlayRepeatWeight = 4;
 constexpr int DrawPlayCaptureWeight = 2;
 
 // Reads the "Attack Mode" combo option.
-// HumanKiller: Human-like Bare King until a mate has been missed once in this
-// game (set by the engine, see Engine::killer_check_run), then full BestMove
-// (no PV6, time-based Original / ImprovedMultiPV2 / ImprovedMultiPV3) until
-// the next game.
+// HumanKiller: pure Human-like until a forced mate is intentionally missed once
+// in this game (choosing the first non-mate PV candidate scoring >= KillerMinSafeCp),
+// then full BestMove (no PV6, time-based Original / ImprovedMultiPV2 /
+// ImprovedMultiPV3) until the next game.
 inline std::atomic<bool> killerFull{false};
-constexpr TimePoint KillerCheckMs = 1000;  // mate check per move at most
-// Hash of the HumanKiller mate check (allocated on its first use).
-constexpr usize KillerHashMB = 16;
+constexpr int            KillerMinSafeCp = 150;  // minimum safe cp for intentional mate miss
 
 AttackMode parse(const OptionsMap& options);
 }
@@ -400,7 +399,6 @@ struct LimitsType {
     u64                      nodes;
     bool                     ponderMode;
     bool                     forceImproved;  // bench: no info string Search Algorithm
-    bool                     killerCheck = false;  // HumanKiller mate check: Best Move, silent
     SearchAlgorithm          algo;           // chosen by Engine::go() for normal thinking
     SearchAlgorithm          ponderAlgo;     // chosen by Engine::go() while pondering
     const char*              algoReason;     // why (info string), nullptr in bench
