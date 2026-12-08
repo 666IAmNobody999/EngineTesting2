@@ -1994,6 +1994,7 @@ Value Search::Worker::search(
     ss->statScore              = 0;
     (ss + 2)->cutoffCnt        = 0;
     (ss + 1)->priorNMPFailHigh = 0;
+    (ss + 1)->ccSacPly         = 0;
 
     const auto correctionValue = correction_value(*this, pos, ss);
 
@@ -2125,13 +2126,13 @@ Value Search::Worker::search(
 
     // Step 8. Razoring
     // If eval is really low, skip search entirely and return the qsearch value
-    if (allNode && eval < alpha - 511 * depth && !seekMate)
+    if (allNode && eval < alpha - 511 * depth && !seekMate && !ss->ccSacPly)
         return qsearch<NonPV>(pos, ss, alpha, beta);
 
     // Step 9. Futility pruning: child node
     // The depth condition is important for mate finding. It should NOT be tuned.
-    if (!ss->ttPv && depth < (seekMate ? 6 : 15) && eval >= beta && (!ttData.move || ttCapture)
-        && !is_loss(beta) && !is_win(eval))
+    if (!ss->ttPv && !ss->ccSacPly && depth < (seekMate ? 6 : 15) && eval >= beta
+        && (!ttData.move || ttCapture) && !is_loss(beta) && !is_win(eval))
     {
         Value futilityMult = std::min(41 + depth * 4, 127);
         futilityMult -= 33 * !ss->ttHit;
@@ -2145,7 +2146,7 @@ Value Search::Worker::search(
     }
 
     // Step 10. Null move search with verification search
-    if (cutNode
+    if (cutNode && !ss->ccSacPly
         && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 8 * depth - 51 * improving + 188
         && !excludedMove && pos.major_material(us) && ss->ply >= nmpMinPly && beta >= -2000)
     {
@@ -2204,7 +2205,8 @@ Value Search::Worker::search(
     // If we have a good enough capture (or queen promotion) and a reduced search
     // returns a value much above beta, we can (almost) safely prune the previous move.
     probCutBeta = beta + 252 - 66 * improving;
-    if (depth >= 3 && !is_decisive(beta) && !(is_valid(ttData.value) && ttData.value < probCutBeta))
+    if (!ss->ccSacPly && depth >= 3 && !is_decisive(beta)
+        && !(is_valid(ttData.value) && ttData.value < probCutBeta))
     {
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
 
@@ -2268,6 +2270,11 @@ moves_loop:  // When in check, search starts here
     const bool cnVsR = pos.count<ROOK>(us) == 0 && pos.count<ROOK>(~us) == 1
                     && pos.count<CANNON>(us) == 1 && pos.count<KNIGHT>(us) == 1
                     && pos.count<CANNON>(~us) == 0 && pos.count<KNIGHT>(~us) == 0;
+
+    // Double Cannon vs single Cannon endgame enhancement (only triggers for CC vs C)
+    const bool   ccVsC   = pos.count<ROOK>() == 0 && pos.count<KNIGHT>() == 0
+                        && pos.count<CANNON>(us) == 2 && pos.count<CANNON>(~us) == 1;
+    const Square ccThemK = ccVsC ? pos.king_square(~us) : SQ_NONE;
 
     Move cnVsRDeferred[4];
     int  cnVsRDeferredCnt       = 0;
@@ -2360,10 +2367,16 @@ moves_loop:  // When in check, search starts here
           && (type_of(movedPiece) == KING || type_of(movedPiece) == CANNON
               || type_of(movedPiece) == KNIGHT);
 
-        if (!rootNode && pos.major_material(us) && !is_loss(bestValue) && !cnVsRKeyPiece)
+        // In CC vs C endgames, exempt a quiet cannon sacrifice placed orthogonally
+        // adjacent to the enemy king from SEE/futility pruning and LMR.
+        const bool ccVsCSac = ccVsC && !capture && type_of(movedPiece) == CANNON
+                           && bool(Attacks::PseudoAttacks[KING][ccThemK] & move.to_sq());
+
+        if (!rootNode && pos.major_material(us) && !is_loss(bestValue) && !cnVsRKeyPiece
+            && !ccVsCSac && !ss->ccSacPly)
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (moveCount >= (3 + depth * depth) / (2 - improving))
+            if (!ccVsC && moveCount >= (3 + depth * depth) / (2 - improving))
                 mp.skip_quiet_moves();
 
             // Reduced depth of the next LMR search
@@ -2578,10 +2591,16 @@ moves_loop:  // When in check, search starts here
             // When seeking a mate, reduce non-checking moves more and checking moves less
             if (seekMate && r > 0)
                 r += (givesCheck ? -r : r) / 4;
+
+            // In CC vs C endgames, do not reduce a quiet cannon sacrifice adjacent to the enemy king.
+            if (ccVsCSac)
+                r = 0;
         }
 
+        (ss + 1)->ccSacPly = ccVsCSac ? 8 : (ss->ccSacPly ? ss->ccSacPly - 1 : 0);
+
         // Apply the computed LMR
-        if (depth >= 2 && moveCount > 1)
+        if (depth >= 2 && moveCount > 1 && !ccVsCSac)
         {
             // In general we want to cap the LMR depth search at newDepth, but when
             // reduction is negative, we allow this move a limited search extension
@@ -2614,7 +2633,7 @@ moves_loop:  // When in check, search starts here
         }
 
         // Step 19. Full-depth search when LMR is skipped
-        else if (!PvNode || moveCount > 1)
+        else if (!PvNode || (moveCount > 1 && !ccVsCSac))
         {
             // Increase reduction if ttMove is not present
             if (!ttData.move)
@@ -2622,13 +2641,15 @@ moves_loop:  // When in check, search starts here
 
             // If expected reduction is high, we reduce search depth here
             value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
-                                   newDepth - (r > 3141) - (r > 4874 && newDepth > 2), !cutNode);
+                                   ccVsCSac ? newDepth
+                                            : newDepth - (r > 3141) - (r > 4874 && newDepth > 2),
+                                   !cutNode);
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
         // or after a fail high, otherwise let the parent node fail low with
         // value <= alpha and try another move.
-        if (PvNode && (moveCount == 1 || value > alpha))
+        if (PvNode && (moveCount == 1 || ccVsCSac || value > alpha))
         {
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
@@ -2642,7 +2663,9 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
-            value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
+            value = (rootNode && ccVsCSac)
+                    ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
+                    : -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
         }
 
         // Step 21. Undo move
