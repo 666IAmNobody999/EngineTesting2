@@ -1085,28 +1085,18 @@ bool is_engine_match() { return engineMatchLatched.load(std::memory_order_relaxe
 bool real_play_active() { return realPlayTuningActive.load(std::memory_order_relaxed); }
 
 bool refresh_engine_match_mode() {
-    if (!engineMatchLatched.load(std::memory_order_relaxed))
+    if (!engineMatchLatched.load(std::memory_order_relaxed) && detect_engine_match_snapshot())
     {
-        static std::atomic<ULONGLONG> lastSnapshotTick{0};
-        const ULONGLONG               nowTick = GetTickCount64();
-        const ULONGLONG               prev    = lastSnapshotTick.load(std::memory_order_relaxed);
-        if (prev == 0 || nowTick - prev >= 2000)
-        {
-            lastSnapshotTick.store(nowTick, std::memory_order_relaxed);
-            if (detect_engine_match_snapshot())
-            {
-                engineMatchLatched.store(true, std::memory_order_relaxed);
+        engineMatchLatched.store(true, std::memory_order_relaxed);
 
-                // If this process had previously entered real-play tuning and later
-                // transitioned into an engine match, undo our own power plan and High priority.
-                if (realPlayTuningActive.exchange(false, std::memory_order_relaxed))
-                {
-                    release_power_plan();
-                    HANDLE proc = GetCurrentProcess();
-                    if (GetPriorityClass(proc) == HIGH_PRIORITY_CLASS)
-                        SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
-                }
-            }
+        // If this process had previously entered real-play tuning and later
+        // transitioned into an engine match, undo our own power plan and High priority.
+        if (realPlayTuningActive.exchange(false, std::memory_order_relaxed))
+        {
+            release_power_plan();
+            HANDLE proc = GetCurrentProcess();
+            if (GetPriorityClass(proc) == HIGH_PRIORITY_CLASS)
+                SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
         }
     }
 
