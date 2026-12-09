@@ -625,6 +625,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     networkFile{std::nullopt, ""},
     network(numaContext, get_default_network()) {
 
+    lastFen = StartFEN;
     pos.set(StartFEN, &states->back());
 
     options.add(  //

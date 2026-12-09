@@ -56,10 +56,10 @@
     #include <psapi.h>
 
 extern "C" {
-using OpenProcessToken_t      = bool (*)(HANDLE, DWORD, PHANDLE);
-using LookupPrivilegeValueA_t = bool (*)(LPCSTR, LPCSTR, PLUID);
+using OpenProcessToken_t      = BOOL(WINAPI*)(HANDLE, DWORD, PHANDLE);
+using LookupPrivilegeValueA_t = BOOL(WINAPI*)(LPCSTR, LPCSTR, PLUID);
 using AdjustTokenPrivileges_t =
-  bool (*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
+  BOOL(WINAPI*)(HANDLE, BOOL, PTOKEN_PRIVILEGES, DWORD, PTOKEN_PRIVILEGES, PDWORD);
 }
 #endif
 
@@ -356,7 +356,10 @@ auto windows_try_with_large_page_privileges([[maybe_unused]] FuncYesT&& fyes, Fu
         return fno();
 
     if (!LookupPrivilegeValueA_f(nullptr, "SeLockMemoryPrivilege", &luid))
+    {
+        CloseHandle(hProcessToken);
         return fno();
+    }
 
     TOKEN_PRIVILEGES tp{};
     TOKEN_PRIVILEGES prevTp{};
@@ -373,7 +376,10 @@ auto windows_try_with_large_page_privileges([[maybe_unused]] FuncYesT&& fyes, Fu
     if (!AdjustTokenPrivileges_f(hProcessToken, FALSE, &tp, sizeof(TOKEN_PRIVILEGES), &prevTp,
                                  &prevTpLen)
         || GetLastError() != ERROR_SUCCESS)
+    {
+        CloseHandle(hProcessToken);
         return fno();
+    }
 
     auto&& ret = fyes(largePageSize);
 
