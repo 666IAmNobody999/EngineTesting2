@@ -496,6 +496,17 @@ CXXFLAGS = $(ENV_CXXFLAGS) -Wall -Wcast-qual -fno-exceptions -std=c++17 $(EXTRAC
 DEPENDFLAGS = $(ENV_DEPENDFLAGS) -std=c++17
 LDFLAGS = $(ENV_LDFLAGS) $(EXTRALDFLAGS)
 
+# tls=<absolute path>: install prefix of mbedTLS (include/, lib/), used for the
+# https remote EngineKnowledge book where the system offers no HTTP library
+# (Android, see netfetch.cpp and the Android job). A command-line variable, so
+# it also reaches the PGO and universal sub-makes.
+ifneq ($(tls),)
+	CXXFLAGS += -DNETFETCH_MBEDTLS -isystem $(tls)/include
+	DEPENDFLAGS += -DNETFETCH_MBEDTLS -isystem $(tls)/include
+	TLS_LIBS := -L$(tls)/lib -lmbedtls -lmbedx509 -lmbedcrypto
+	LDFLAGS += $(TLS_LIBS)
+endif
+
 # yitian=yes: default "Repetition Rule" YiTianRule (Sixty Move Rule off) and
 # "ScoreType" Elo (弈天棋缘版). Command-line variable reaches PGO/universal sub-makes.
 ifeq ($(yitian),yes)
@@ -1439,7 +1450,7 @@ ARCH_OBJS := $(TEMP_DIR)/$(BASELINE_ARCH)/pikafish.o \
 
 UNIVERSAL_COMMON_OBJ := $(patsubst %,$(TEMP_DIR)/$(BASELINE_ARCH)/%,$(notdir $(patsubst %.S,%.o,$(filter %.S,$(SRCS)))))
 
-UNIVERSAL_FINAL_FLAGS := -fno-exceptions -Os
+UNIVERSAL_FINAL_FLAGS := -fno-exceptions -Os $(TLS_LIBS)
 
 ifeq ($(TARGET_KERNEL),Darwin)
   UNIVERSAL_FINAL_FLAGS += $(mac_target_flags)

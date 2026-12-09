@@ -38,6 +38,7 @@
 #include "movegen.h"
 #include "misc.h"
 #include "nnue/network.h"
+#include "netfetch.h"
 #include "nnue/nnue_common.h"
 #include "numa.h"
 #include "perft.h"
@@ -152,7 +153,8 @@ Move book_move(const Position& pos, int maxDepth, u64 persona) {
 // code on the left; 1 bit 0 per empty square, 1 bit 1 and 4 bits code (red
 // RNBAKCP 1..7, black + 8) per piece. The move is (from row << 12 | from file << 8
 // | to row << 4 | to file), rows from the top, in that board. The file is read
-// with a binary search at each lookup, never loaded into memory.
+// with a binary search at each lookup, never loaded into memory; a URL reads it
+// from a web server (see RemoteBook).
 namespace Knowledge {
 
 constexpr usize HeaderSize = 16, RecordSize = 24, MaxMoves = 64;
@@ -223,29 +225,51 @@ u64 le(const unsigned char* p, int n) {
     return v;
 }
 
-// All the moves of the file for `key`, decoded for `pos` (`mirror` as used for the
-// key), appended to `out`.
-void read_moves(std::ifstream& f, u64 count, u64 key, const Position& pos, bool mirror,
-                std::vector<Entry>& out) {
-    unsigned char rec[RecordSize];
-    auto          read_at = [&](u64 i) {
+// Fixed size records of the book, read by index: a local file (binary search,
+// never loaded into memory) or a remote file over HTTP(S) Range requests.
+struct Reader {
+    virtual ~Reader() = default;
+    // Record `i` into rec, false on a read error
+    virtual bool get(u64 i, unsigned char* rec) = 0;
+    // Narrows [lo, hi) around the records of `key` (keys are sorted)
+    virtual bool narrow(u64, u64&, u64&) { return true; }
+};
+
+struct FileReader final: Reader {
+    std::ifstream& f;
+    explicit FileReader(std::ifstream& s) :
+        f(s) {}
+    bool get(u64 i, unsigned char* rec) override {
         f.seekg(std::streamoff(HeaderSize + i * RecordSize));
         return bool(f.read(reinterpret_cast<char*>(rec), RecordSize));
-    };
-    u64 lo = 0, hi = count;  // first record with a key >= `key`
+    }
+};
+
+// All the moves of the book for `key`, decoded for `pos` (`mirror` as used for
+// the key), appended to `out`. False on a read error.
+bool read_moves(Reader& r, u64 count, u64 key, const Position& pos, bool mirror,
+                std::vector<Entry>& out) {
+    unsigned char rec[RecordSize];
+    u64           lo = 0, hi = count;  // first record with a key >= `key`
+    if (!r.narrow(key, lo, hi))
+        return false;
     while (lo < hi)
     {
         const u64 mid = lo + (hi - lo) / 2;
-        if (!read_at(mid))
-            return;
+        if (!r.get(mid, rec))
+            return false;
         if (le(rec, 8) < key)
             lo = mid + 1;
         else
             hi = mid;
     }
     const bool black = pos.side_to_move() == BLACK;
-    for (u64 i = lo; i < count && out.size() < MaxMoves && read_at(i) && le(rec, 8) == key; ++i)
+    for (u64 i = lo; i < count && out.size() < MaxMoves; ++i)
     {
+        if (!r.get(i, rec))
+            return false;
+        if (le(rec, 8) != key)
+            break;
         const int mv = int(le(rec + 8, 2));
         int fr = (mv >> 12) & 15, fc = (mv >> 8) & 15, tr = (mv >> 4) & 15, tc = mv & 15;
         if (fr > 9 || tr > 9 || fc > 8 || tc > 8)
@@ -260,7 +284,162 @@ void read_moves(std::ifstream& f, u64 count, u64 key, const Position& pos, bool 
         out.push_back({m, int(i16(le(rec + 10, 2))),
                        le(rec + 12, 4) + le(rec + 16, 4) + le(rec + 20, 4)});
     }
+    return true;
 }
+
+// A book on a web server ("EngineKnowledge File" http://... or https://...).
+// The keys are FNV-1a hashes, i.e. uniform, so the record of a key is close to
+// count * key / 2^64: one Range request of Window records (about 96 KB) around
+// that estimate normally contains it, and the whole file (131 MB) is never
+// downloaded. Every lookup has a strict time budget; after a network error the
+// remote book is skipped for RetryMs, and after OutOfBookStop positions in a
+// row without a book move it is skipped until the next game (a lower game ply),
+// so that a game out of the book does not pay for a request at every move.
+struct RemoteBook {
+    static constexpr u64       Window = 4096, MaxWindows = 16;
+    static constexpr TimePoint RetryMs = 60000;
+    static constexpr int       OutOfBookStop = 3;
+
+    struct Block {
+        u64         start = 0, n = 0;
+        std::string data;
+    };
+
+    std::string        url;
+    u64                count = 0;
+    bool               valid = false;
+    TimePoint          failedAt = 0;
+    bool               failed = false;
+    std::vector<Block> blocks;  // most recently used last
+    int                misses = 0;
+    int                lastPly = -1;
+
+    void reset(const std::string& u) {
+        url    = u;
+        count  = 0;
+        valid  = false;
+        failed = false;
+        blocks.clear();
+        misses  = 0;
+        lastPly = -1;
+    }
+
+    void fail(const std::string& why) {
+        failed   = true;
+        failedAt = now();
+        blocks.clear();
+        sync_cout << "info string EngineKnowledge: remote book unavailable (" << why
+                  << "), retry in " << RetryMs / 1000 << " s" << sync_endl;
+    }
+
+    bool open(TimePoint deadline) {
+        std::string data, err;
+        u64         total = 0;
+        if (!NetFetch::read_range(url, 0, HeaderSize, data, total,
+                                  int(std::max<TimePoint>(deadline - now(), 1)), err))
+        {
+            fail(err);
+            return false;
+        }
+        const auto* head = reinterpret_cast<const unsigned char*>(data.data());
+        if (data.size() < HeaderSize || std::memcmp(head, "HSEK", 4) || le(head + 4, 4) != 1)
+        {
+            fail("not an EngineKnowledge file");
+            return false;
+        }
+        count = le(head + 8, 8);
+        if (total && count > (total - std::min<u64>(total, HeaderSize)) / RecordSize)
+        {
+            fail("file size does not match its header");
+            return false;
+        }
+        valid  = true;
+        failed = false;
+        sync_cout << "info string EngineKnowledge: remote book " << url << " (" << count
+                  << " moves)" << sync_endl;
+        return true;
+    }
+
+    struct Lookup final: Reader {
+        RemoteBook& b;
+        TimePoint   deadline;
+        Lookup(RemoteBook& book, TimePoint d) :
+            b(book),
+            deadline(d) {}
+
+        // The block holding record i, fetched (centred on `centre`) if needed
+        const Block* block(u64 i, u64 centre) {
+            for (usize k = 0; k < b.blocks.size(); ++k)
+                if (i >= b.blocks[k].start && i < b.blocks[k].start + b.blocks[k].n)
+                {
+                    std::rotate(b.blocks.begin() + k, b.blocks.begin() + k + 1, b.blocks.end());
+                    return &b.blocks.back();
+                }
+            const int left = int(deadline - now());
+            if (left <= 0)
+            {
+                b.fail("timeout");
+                return nullptr;
+            }
+            Block blk;
+            blk.start = std::min(centre > Window / 2 ? centre - Window / 2 : 0,
+                                 b.count > Window ? b.count - Window : 0);
+            blk.start = std::min(blk.start, i);
+            blk.n     = std::min(Window, b.count - blk.start);
+            u64         total = 0;
+            std::string err;
+            if (!NetFetch::read_range(b.url, HeaderSize + blk.start * RecordSize, blk.n * RecordSize,
+                                      blk.data, total, left, err))
+            {
+                b.fail(err);
+                return nullptr;
+            }
+            if (blk.data.size() != blk.n * RecordSize)
+            {
+                b.fail("short read");
+                return nullptr;
+            }
+            if (b.blocks.size() >= MaxWindows)
+                b.blocks.erase(b.blocks.begin());
+            b.blocks.push_back(std::move(blk));
+            return &b.blocks.back();
+        }
+
+        bool get(u64 i, unsigned char* rec) override {
+            const Block* blk = block(i, i + Window / 2 - 1);  // runs go upwards
+            if (!blk)
+                return false;
+            std::memcpy(rec, blk->data.data() + (i - blk->start) * RecordSize, RecordSize);
+            return true;
+        }
+
+        bool narrow(u64 key, u64& lo, u64& hi) override {
+            if (b.count == 0)
+                return true;
+            u64 est = std::min(u64(double(key) / 18446744073709551616.0 * double(b.count)), b.count - 1);
+            for (int tries = 0; tries < 8; ++tries)
+            {
+                const Block* blk = block(est, est);
+                if (!blk)
+                    return false;
+                const auto* d     = reinterpret_cast<const unsigned char*>(blk->data.data());
+                const u64   first = le(d, 8), last = le(d + (blk->n - 1) * RecordSize, 8);
+                const u64   start = blk->start, end = blk->start + blk->n;
+                if (key <= first && start > 0)
+                    est = start - 1 - std::min<u64>(start - 1, Window / 2 - 1);
+                else if (key > last && end < b.count)
+                    est = end + Window / 2;
+                else
+                {
+                    lo = start, hi = end;
+                    return true;
+                }
+                est = std::min(est, b.count - 1);
+            }
+            return true;  // keys not uniform: a plain binary search over the blocks
+        }
+    };
+};
 
 enum class Mode {
     BEST_MOVE,
@@ -268,14 +447,99 @@ enum class Mode {
     FULLY_RANDOM
 };
 
-// The move of the file for `pos`, Move::none() if none (no file, not a book
-// position, no legal move left). Among the legal moves that do not repeat a
-// position of the game: BEST_MOVE picks only the highest score (ties weighted
-// by games, at least 1); NORMAL picks within ScoreMargin below the best score
-// weighted by games; FULLY_RANDOM picks uniformly at random among all of them.
-Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* found) {
+// The move to play among `entries` for `pos`, Move::none() if none. Among the
+// legal moves that do not repeat a position of the game: BEST_MOVE picks only
+// the highest score (ties weighted by games, at least 1); NORMAL picks within
+// ScoreMargin below the best score weighted by games; FULLY_RANDOM picks
+// uniformly at random among all of them.
+Move choose(std::vector<Entry>& entries, Position& pos, Mode mode, usize* found) {
     constexpr int ScoreMargin = 20;
 
+    const MoveList<ALL> legal(pos);
+    std::vector<Entry>    ok;
+    for (const Entry& e : entries)
+    {
+        if (!legal.contains(e.move))
+            continue;
+        StateInfo st;
+        pos.do_move(e.move, st);
+        bool             repeats = false;
+        const StateInfo* p       = st.previous;
+        for (int i = 1; p && i <= st.rule60 && !repeats; ++i, p = p->previous)
+            repeats = !(i & 1) && p->key == st.key;
+        pos.undo_move(e.move);
+        if (!repeats)
+            ok.push_back(e);
+    }
+    if (found)
+        *found = ok.size();
+    if (ok.empty())
+        return Move::none();
+
+    static PRNG rng(u64(now()) | 1);
+    if (mode == Mode::FULLY_RANDOM)
+        return ok[rng.rand<u64>() % ok.size()].move;
+
+    int best = ok[0].score;
+    for (const Entry& e : ok)
+        best = std::max(best, e.score);
+    const int margin = mode == Mode::NORMAL ? ScoreMargin : 0;
+    u64       total  = 0;
+    for (Entry& e : ok)
+        total += e.games = e.score >= best - margin ? std::max<u64>(e.games, 1) : 0;
+
+    u64 r = rng.rand<u64>() % total;
+    for (const Entry& e : ok)
+        if (r < e.games)
+            return e.move;
+        else
+            r -= e.games;
+    return ok[0].move;
+}
+
+// Both orientations of `pos` (canonical first; a book written without the
+// mirror rule has the other one as well).
+bool lookup(Reader& r, u64 count, const Position& pos, std::vector<Entry>& entries) {
+    const bool canon  = canonical_mirror(pos);
+    const u64  hCanon = key_hash(pos, canon);
+    if (!read_moves(r, count, hCanon, pos, canon, entries))
+        return false;
+    if (const u64 other = key_hash(pos, !canon); other != hCanon)
+        return read_moves(r, count, other, pos, !canon, entries);
+    return true;
+}
+
+// The move of the remote book `url` for `pos` within budgetMs (see RemoteBook)
+Move probe_remote(const std::string& url, Position& pos, Mode mode, usize* found, int budgetMs) {
+    static RemoteBook book;
+    if (book.url != url)
+        book.reset(url);
+
+    const int ply = pos.game_ply();
+    if (ply < book.lastPly)  // a new game
+        book.misses = 0;
+    book.lastPly = ply;
+
+    const TimePoint start = now();
+    if (book.misses >= RemoteBook::OutOfBookStop
+        || (book.failed && start - book.failedAt < RemoteBook::RetryMs))
+        return Move::none();
+    const TimePoint deadline = start + budgetMs;
+    if (!book.valid && !book.open(deadline))
+        return Move::none();
+
+    std::vector<Entry>   entries;
+    RemoteBook::Lookup   r(book, deadline);
+    if (!lookup(r, book.count, pos, entries))
+        return Move::none();
+    const Move m = choose(entries, pos, mode, found);
+    book.misses  = m ? 0 : book.misses + 1;
+    return m;
+}
+
+// The move of the local file for `pos`, Move::none() if none (no file, not a
+// book position, no legal move left).
+Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* found) {
     struct FileCache {
         std::filesystem::path path;
         std::ifstream         stream;
@@ -334,53 +598,9 @@ Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* f
 
     cache.stream.clear();
     std::vector<Entry> entries;
-    const bool         canon  = canonical_mirror(pos);
-    const u64          hCanon = key_hash(pos, canon);
-    read_moves(cache.stream, cache.count, hCanon, pos, canon, entries);
-    // A book written without the mirror rule: the other orientation as well.
-    if (const u64 other = key_hash(pos, !canon); other != hCanon)
-        read_moves(cache.stream, cache.count, other, pos, !canon, entries);
-
-    const MoveList<ALL> legal(pos);
-    std::vector<Entry>    ok;
-    for (const Entry& e : entries)
-    {
-        if (!legal.contains(e.move))
-            continue;
-        StateInfo st;
-        pos.do_move(e.move, st);
-        bool             repeats = false;
-        const StateInfo* p       = st.previous;
-        for (int i = 1; p && i <= st.rule60 && !repeats; ++i, p = p->previous)
-            repeats = !(i & 1) && p->key == st.key;
-        pos.undo_move(e.move);
-        if (!repeats)
-            ok.push_back(e);
-    }
-    if (found)
-        *found = ok.size();
-    if (ok.empty())
-        return Move::none();
-
-    static PRNG rng(u64(now()) | 1);
-    if (mode == Mode::FULLY_RANDOM)
-        return ok[rng.rand<u64>() % ok.size()].move;
-
-    int best = ok[0].score;
-    for (const Entry& e : ok)
-        best = std::max(best, e.score);
-    const int margin = mode == Mode::NORMAL ? ScoreMargin : 0;
-    u64       total  = 0;
-    for (Entry& e : ok)
-        total += e.games = e.score >= best - margin ? std::max<u64>(e.games, 1) : 0;
-
-    u64 r = rng.rand<u64>() % total;
-    for (const Entry& e : ok)
-        if (r < e.games)
-            return e.move;
-        else
-            r -= e.games;
-    return ok[0].move;
+    FileReader         r(cache.stream);
+    lookup(r, cache.count, pos, entries);
+    return choose(entries, pos, mode, found);
 }
 
 }  // namespace Knowledge
@@ -622,7 +842,9 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // EngineKnowledge: the external book EngineKnowledge.bin (see Knowledge::probe),
     // at full strength in every Attack Mode but Forced Draw; nothing happens when
     // the file does not exist. A relative "EngineKnowledge File" is looked for next
-    // to the engine, then in the working directory.
+    // to the engine, then in the working directory. An http:// or https:// URL
+    // reads the book from a web server with HTTP Range requests (about 96 KB per
+    // move, the file is never downloaded; see Knowledge::probe_remote).
     options.add("EngineKnowledge", Option(true));
     options.add("EngineKnowledge File", Option("EngineKnowledge.bin"));
     options.add("Knowledge Mode",
@@ -716,8 +938,23 @@ void Engine::go(Search::LimitsType& limits) {
             const auto km = options["Knowledge Mode"] == "Normal"      ? Knowledge::Mode::NORMAL
                           : options["Knowledge Mode"] == "FullyRandom" ? Knowledge::Mode::FULLY_RANDOM
                                                                        : Knowledge::Mode::BEST_MOVE;
-            usize      n  = 0;
-            m             = Knowledge::probe(knowledge_path(), pos, km, &n);
+            usize             n    = 0;
+            const std::string file = std::string(options["EngineKnowledge File"]);
+            if (NetFetch::is_url(file))
+            {
+                // Remote book: at most 1/40 of the remaining time (1/4 of a
+                // fixed move time), never more than 2 s, skipped below 100 ms
+                const Color us     = pos.side_to_move();
+                TimePoint   budget = 2000;
+                if (limits.use_time_management())
+                    budget = std::min<TimePoint>(budget, limits.time[us] / 40 + limits.inc[us] / 4);
+                else if (limits.movetime)
+                    budget = std::min<TimePoint>(budget, limits.movetime / 4);
+                if (budget >= 100)
+                    m = Knowledge::probe_remote(file, pos, km, &n, int(budget));
+            }
+            else
+                m = Knowledge::probe(knowledge_path(), pos, km, &n);
             if (m)
                 sync_cout << "info string EngineKnowledge: " << UCIEngine::move(m) << " ("
                           << n << " book move" << (n > 1 ? "s" : "") << ")" << sync_endl;
