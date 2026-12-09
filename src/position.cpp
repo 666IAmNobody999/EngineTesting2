@@ -1238,7 +1238,6 @@ void Position::do_null_move_impl(StateInfo& newSt) {
 
     st->key ^= Zobrist::side;
 
-    st->move          = Move::null();
     st->pliesFromNull = 0;
     st->repWindow     = 0;
 
@@ -1689,9 +1688,9 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
     if (d == -1)
     {
         StateInfo nullSt;
-        do_null_move_impl<false>(nullSt);
+        do_null_move(nullSt);
         bool mateThreat = has_mate_threat(0, maxDepth);
-        undo_null_move_impl<false>();
+        undo_null_move();
         return mateThreat;
     }
 
@@ -1704,22 +1703,19 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
         if (!gives_check(check))
             continue;
 
-        new (&scratchDirties.dirtyThreats) DirtyThreats;
-        do_move_impl<false>(check, tempSt[0], true, scratchDirties, nullptr, nullptr);
+        do_move(check, tempSt[0]);
         bool solvable = false;
 
         for (const auto& evasion : MoveList<ALL>(*this))
         {
-            new (&scratchDirties.dirtyThreats) DirtyThreats;
-            do_move_impl<false>(evasion, tempSt[1], gives_check(evasion), scratchDirties, nullptr,
-                                nullptr);
+            do_move(evasion, tempSt[1]);
             solvable = !has_mate_threat(d + 1, maxDepth);
-            undo_move_impl<false>(evasion);
+            undo_move(evasion);
             if (solvable)
                 break;
         }
 
-        undo_move_impl<false>(check);
+        undo_move(check);
         if (!solvable)
             return true;
     }
@@ -2066,8 +2062,6 @@ void Position::publish_sky_history() {
 bool Position::sky_chase_exceeded() {
 
     StateInfo* const cur = st;
-    if (cur->pliesFromNull == 0)
-        return false;
     const StateInfo* pp    = cur->previous->previous;
     const bool       qizhe = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
 
