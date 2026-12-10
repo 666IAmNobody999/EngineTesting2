@@ -336,9 +336,12 @@ bool Search::Worker::iterative_deepening() {
     if (skill.enabled())
         multiPV = std::max(multiPV, skill.elo ? Skill::human_multipv(skill.elo) : usize(4));
 
-    rootColor   = rootPos.side_to_move();
-    attackMode  = Attack::parse(options);
-    evalShaping = Attack::bare_king(attackMode);
+    rootColor    = rootPos.side_to_move();
+    attackMode   = Attack::parse(options);
+    evalShaping  = Attack::bare_king(attackMode);
+    analysisMode = limits.infinite
+                || (!limits.use_time_management() && !limits.movetime && !limits.depth
+                    && !limits.nodes && !limits.mate);
     // Forced Draw looks for draws on purpose, so it keeps repetitions.
     // The other modes avoid a repetition only while clearly better (see below).
     avoidRepetitionOpt = bool(options["Avoid_Repetition"]) && attackMode != AttackMode::FORCED_DRAW;
@@ -2268,8 +2271,8 @@ moves_loop:  // When in check, search starts here
                     && pos.count<CANNON>(us) == 1 && pos.count<KNIGHT>(us) == 1
                     && pos.count<CANNON>(~us) == 0 && pos.count<KNIGHT>(~us) == 0;
 
-    // Double Cannon vs single Cannon endgame enhancement (only triggers for CC vs C)
-    const bool   ccVsC   = pos.count<ROOK>() == 0 && pos.count<KNIGHT>() == 0
+    // Double Cannon vs single Cannon endgame enhancement (analysis mode only)
+    const bool   ccVsC   = analysisMode && pos.count<ROOK>() == 0 && pos.count<KNIGHT>() == 0
                         && pos.count<CANNON>(us) == 2 && pos.count<CANNON>(~us) == 1;
     const Square ccThemK = ccVsC ? pos.king_square(~us) : SQ_NONE;
 

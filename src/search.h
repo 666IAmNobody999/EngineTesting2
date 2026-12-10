@@ -599,7 +599,8 @@ class Worker {
     // Bare King helpers (see AttackMode). Both are no-ops in BEST_MOVE mode.
     Value attack_shape_eval(Value v, const Position& pos) const;
     Value attack_shape_win(Value v, const Position& pos, int ply) const;
-    bool      seekMate = false;
+    bool      seekMate     = false;
+    bool      analysisMode = false;
     Value     rootDelta;
     int       rootDeltaDiv1128 = 0;
 
