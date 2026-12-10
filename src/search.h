@@ -389,6 +389,8 @@ struct LimitsType {
         algo                       = SearchAlgorithm::IMPROVED_MULTIPV3;
         ponderAlgo                 = SearchAlgorithm::IMPROVED_MULTIPV3;
         algoReason                 = nullptr;
+        egtbGen                    = 0;
+        egtbUseDTC                 = false;
     }
 
     bool use_time_management() const { return time[WHITE] || time[BLACK]; }
@@ -407,6 +409,10 @@ struct LimitsType {
     // sixtyOffers the offers to fall back to after the captures, then all moves.
     std::vector<std::string> sixtyOffers;
     bool                     sixtyGuard = false;
+    // Cloud EGTB asynchronous query generation (0 = disabled for this search).
+    u64                      egtbGen    = 0;
+    bool                     egtbUseDTC = false;
+    std::vector<std::string> egtbRuleBans;
 };
 
 
@@ -481,6 +487,7 @@ class SearchManager {
         updates(updateContext) {}
 
     void check_time(Search::Worker& worker);
+    void poll_cloud_egtb(Search::Worker& worker);
 
     void output_pv(Search::Worker&           worker,
                    const ThreadPool&         threads,
@@ -502,6 +509,10 @@ class SearchManager {
     int humanMissed = 0;
     // Human-like: plies to mate of the mating line played on the last move, 0 if none
     int humanMatePly = 0;
+
+    // Cloud EGTB result received for the active search (main thread only).
+    Move egtbMove   = Move::none();
+    bool egtbLogged = false;
 
     const UpdateContext& updates;
 };

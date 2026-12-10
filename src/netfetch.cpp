@@ -62,6 +62,7 @@
 #elif !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
     #define NETFETCH_CURL
     #include <dlfcn.h>
+    #include <mutex>
 #endif
 
 namespace Stockfish::NetFetch {
@@ -625,9 +626,11 @@ struct Response {
     std::string   location;
 };
 
-// One request on the (possibly reused) connection; false with err on failure
-bool exchange(const Url& u, std::uint64_t offset, std::uint64_t length, std::string& out,
-              Response& res, Clock::time_point deadline, std::string& err) {
+// One request on the (possibly reused) connection; false with err on failure.
+// When useRange is false, performs a plain HTTP GET (reading up to length bytes)
+// and keeps the Keep-Alive connection open whenever the full body is consumed.
+bool exchange(const Url& u, bool useRange, std::uint64_t offset, std::uint64_t length,
+              std::string& out, Response& res, Clock::time_point deadline, std::string& err) {
     Conn& c = connection(u);
     for (int attempt = 0; attempt < 2; ++attempt)
     {
@@ -638,11 +641,12 @@ bool exchange(const Url& u, std::uint64_t offset, std::uint64_t length, std::str
         std::string hostHeader = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
         if (u.port != (u.tls ? 443 : 80))
             hostHeader += ":" + std::to_string(u.port);
-        const std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + hostHeader
-                              + "\r\nRange: " + range_header(offset, length)
-                              + "\r\nUser-Agent: HuanShen-EngineKnowledge/1.0"
-                                "\r\nAccept: */*\r\nAccept-Encoding: identity"
-                                "\r\nConnection: keep-alive\r\n\r\n";
+        std::string req = "GET " + u.path + " HTTP/1.1\r\nHost: " + hostHeader;
+        if (useRange)
+            req += "\r\nRange: " + range_header(offset, length);
+        req += "\r\nUser-Agent: HuanShen-EngineKnowledge/1.0"
+               "\r\nAccept: */*\r\nAccept-Encoding: identity"
+               "\r\nConnection: keep-alive\r\n\r\n";
         std::string status;
         if (!c.write_all(req, deadline) || !c.line(status, deadline))
         {
@@ -691,11 +695,13 @@ bool exchange(const Url& u, std::uint64_t offset, std::uint64_t length, std::str
         if (res.status == 200 && !res.total && res.hasLength)
             res.total = res.contentLength;
 
-        // The body: all of a 206 (or of a redirect / error with a length, to
-        // keep the connection), only the first `length` bytes of a 200
-        const bool wanted = res.status == 206 || (res.status == 200 && offset == 0);
+        // The body: for range requests, all of a 206 or the first `length` bytes
+        // of a 200; for plain GET, all of a 200 (keeping keep-alive when bounded).
+        const bool wanted = useRange ? (res.status == 206 || (res.status == 200 && offset == 0))
+                                     : (res.status == 200);
         bool       ok     = true;
-        if (res.status == 200 || (!wanted && !(res.hasLength && res.contentLength <= 65536 && !res.chunked)))
+        if ((useRange && res.status == 200)
+            || (!wanted && !(res.hasLength && res.contentLength <= 65536 && !res.chunked)))
         {
             if (wanted)
                 ok = c.take(std::size_t(std::min<std::uint64_t>(length, res.hasLength ? res.contentLength : length)),
@@ -753,6 +759,11 @@ bool exchange(const Url& u, std::uint64_t offset, std::uint64_t length, std::str
     return false;
 }
 
+std::mutex& mbedtls_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 }  // namespace
 
 bool read_range(const std::string& url,
@@ -762,6 +773,7 @@ bool read_range(const std::string& url,
                 std::uint64_t&     total,
                 int                timeoutMs,
                 std::string&       err) {
+    std::lock_guard<std::mutex> lk(mbedtls_mutex());
     out.clear();
     total = 0;
     if (length == 0)
@@ -781,7 +793,7 @@ bool read_range(const std::string& url,
     {
         Url      u;
         Response res;
-        if (parse_url(last.to, u) && exchange(u, offset, length, out, res, deadline, err)
+        if (parse_url(last.to, u) && exchange(u, true, offset, length, out, res, deadline, err)
             && (res.status == 206 || (res.status == 200 && offset == 0)))
         {
             total = res.total;
@@ -802,7 +814,7 @@ bool read_range(const std::string& url,
         }
         Response res;
         out.clear();
-        if (!exchange(u, offset, length, out, res, deadline, err))
+        if (!exchange(u, true, offset, length, out, res, deadline, err))
             return false;
         if (res.status >= 300 && res.status < 400 && !res.location.empty())
         {
@@ -818,6 +830,43 @@ bool read_range(const std::string& url,
         }
         err = res.status == 200 ? "server does not support HTTP Range requests"
                                 : "HTTP status " + std::to_string(res.status);
+        return false;
+    }
+    err = "too many redirects";
+    return false;
+}
+
+bool http_get(const std::string& url,
+              std::string&       out,
+              int                timeoutMs,
+              std::size_t        maxBytes,
+              std::string&       err) {
+    std::lock_guard<std::mutex> lk(mbedtls_mutex());
+    out.clear();
+    if (maxBytes == 0)
+        return true;
+    const auto  deadline = Clock::now() + std::chrono::milliseconds(std::max(timeoutMs, 1));
+    std::string current  = url;
+    for (int redirects = 0; redirects <= 5; ++redirects)
+    {
+        Url u;
+        if (!parse_url(current, u))
+        {
+            err = "invalid URL";
+            return false;
+        }
+        Response res;
+        out.clear();
+        if (!exchange(u, false, 0, maxBytes, out, res, deadline, err))
+            return false;
+        if (res.status >= 300 && res.status < 400 && !res.location.empty())
+        {
+            current = resolve(u, res.location);
+            continue;
+        }
+        if (res.status == 200)
+            return true;
+        err = "HTTP status " + std::to_string(res.status);
         return false;
     }
     err = "too many redirects";
@@ -922,6 +971,7 @@ std::string last_error(const char* what) {
 }  // namespace
 
 static bool request(const std::string& url,
+                    bool               useRange,
                     std::uint64_t      offset,
                     std::uint64_t      length,
                     std::string&       out,
@@ -987,8 +1037,11 @@ static bool request(const std::string& url,
         return w.timeouts(req, t, t, t, t);
     };
 
-    std::wstring hdr = L"Range: " + widen(range_header(offset, length));
-    w.addHeader(req, hdr.c_str(), DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    if (useRange)
+    {
+        std::wstring hdr = L"Range: " + widen(range_header(offset, length));
+        w.addHeader(req, hdr.c_str(), DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+    }
 
     if (!set_timeouts() || !w.send(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0))
     {
@@ -1005,14 +1058,14 @@ static bool request(const std::string& url,
     w.query(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
             &status, &size, WINHTTP_NO_HEADER_INDEX);
 
-    if (status == 206)
+    if (useRange && status == 206)
         total = content_range_total(w.header(req, WINHTTP_QUERY_CUSTOM, L"Content-Range"));
-    else if (status == 200 && offset == 0)
+    else if (status == 200 && (!useRange || offset == 0))
         total = std::strtoull(w.header(req, WINHTTP_QUERY_CONTENT_LENGTH).c_str(), nullptr, 10);
     else
     {
-        err = status == 200 ? "server does not support HTTP Range requests"
-                            : "HTTP status " + std::to_string(status);
+        err = (useRange && status == 200) ? "server does not support HTTP Range requests"
+                                          : "HTTP status " + std::to_string(status);
         return false;
     }
 
@@ -1042,15 +1095,17 @@ static bool request(const std::string& url,
 // deadline (plus a small margin): WinHTTP timeouts are per operation and some
 // proxies or network stacks do not honour them, so a stalled request must
 // never hold up the engine. An abandoned worker finishes on its own later.
-bool read_range(const std::string& url,
-                std::uint64_t      offset,
-                std::uint64_t      length,
-                std::string&       out,
-                std::uint64_t&     total,
-                int                timeoutMs,
-                std::string&       err) {
+static bool run_job(const std::string& url,
+                    bool               useRange,
+                    std::uint64_t      offset,
+                    std::uint64_t      length,
+                    std::string&       out,
+                    std::uint64_t&     total,
+                    int                timeoutMs,
+                    std::string&       err) {
     struct Job {
         std::string             url, out, err;
+        bool                    useRange  = true;
         std::uint64_t           offset = 0, length = 0, total = 0;
         int                     timeoutMs = 0;
         bool                    ok = false, done = false;
@@ -1066,19 +1121,21 @@ bool read_range(const std::string& url,
     }
     auto job       = std::make_shared<Job>();
     job->url       = url;
+    job->useRange  = useRange;
     job->offset    = offset;
     job->length    = length;
     job->timeoutMs = timeoutMs;
     std::thread([job] {
-        std::string o, e;
+        std::string   o, e;
         std::uint64_t t  = 0;
-        const bool    ok = request(job->url, job->offset, job->length, o, t, job->timeoutMs, e);
+        const bool    ok =
+          request(job->url, job->useRange, job->offset, job->length, o, t, job->timeoutMs, e);
         std::lock_guard<std::mutex> lk(job->m);
-        job->out  = std::move(o);
-        job->err  = std::move(e);
+        job->out   = std::move(o);
+        job->err   = std::move(e);
         job->total = t;
-        job->ok   = ok;
-        job->done = true;
+        job->ok    = ok;
+        job->done  = true;
         job->cv.notify_all();
     }).detach();
     std::unique_lock<std::mutex> lk(job->m);
@@ -1091,6 +1148,25 @@ bool read_range(const std::string& url,
     err   = job->err;
     total = job->total;
     return job->ok;
+}
+
+bool read_range(const std::string& url,
+                std::uint64_t      offset,
+                std::uint64_t      length,
+                std::string&       out,
+                std::uint64_t&     total,
+                int                timeoutMs,
+                std::string&       err) {
+    return run_job(url, true, offset, length, out, total, timeoutMs, err);
+}
+
+bool http_get(const std::string& url,
+              std::string&       out,
+              int                timeoutMs,
+              std::size_t        maxBytes,
+              std::string&       err) {
+    std::uint64_t total = 0;
+    return run_job(url, false, 0, maxBytes, out, total, timeoutMs, err);
 }
 
 #elif defined(NETFETCH_CURL)
@@ -1195,6 +1271,11 @@ std::size_t on_data(char* p, std::size_t sz, std::size_t n, void* user) {
     return t.out->size() >= t.length ? (keep == size ? size : 0) : size;
 }
 
+std::mutex& curl_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 }  // namespace
 
 bool read_range(const std::string& url,
@@ -1204,6 +1285,7 @@ bool read_range(const std::string& url,
                 std::uint64_t&     total,
                 int                timeoutMs,
                 std::string&       err) {
+    std::lock_guard<std::mutex> lk(curl_mutex());
     out.clear();
     total = 0;
     if (length == 0)
@@ -1255,6 +1337,54 @@ bool read_range(const std::string& url,
     return true;
 }
 
+bool http_get(const std::string& url,
+              std::string&       out,
+              int                timeoutMs,
+              std::size_t        maxBytes,
+              std::string&       err) {
+    std::lock_guard<std::mutex> lk(curl_mutex());
+    out.clear();
+    if (maxBytes == 0)
+        return true;
+
+    Curl& c = curl();
+    if (!c.load())
+    {
+        err = "libcurl is not available on this system";
+        return false;
+    }
+
+    Transfer t{&out, maxBytes};
+
+    c.reset(c.handle);  // keeps the Keep-Alive connection cache
+    c.set(c.handle, OPT_URL, url.c_str());
+    c.set(c.handle, OPT_USERAGENT, "HuanShen-CloudEGTB/1.0");
+    c.set(c.handle, OPT_FOLLOWLOCATION, 1L);
+    c.set(c.handle, OPT_MAXREDIRS, 5L);
+    c.set(c.handle, OPT_NOSIGNAL, 1L);
+    c.set(c.handle, OPT_TIMEOUT_MS, long(std::max(timeoutMs, 1)));
+    c.set(c.handle, OPT_CONNECTTIMEOUT_MS, long(std::max(timeoutMs, 1)));
+    c.set(c.handle, OPT_HEADERFUNCTION, &on_header);
+    c.set(c.handle, OPT_HEADERDATA, &t);
+    c.set(c.handle, OPT_WRITEFUNCTION, &on_data);
+    c.set(c.handle, OPT_WRITEDATA, &t);
+
+    int rc = c.run(c.handle);
+    c.info(c.handle, INFO_RESPONSE_CODE, &t.status);
+
+    if (rc != 0 && !(rc == CURLE_WRITE_ERROR && out.size() >= maxBytes))
+    {
+        err = c.error(rc);
+        return false;
+    }
+    if (t.status != 200)
+    {
+        err = "HTTP status " + std::to_string(t.status);
+        return false;
+    }
+    return true;
+}
+
 #else
 
 bool read_range(const std::string&, std::uint64_t, std::uint64_t, std::string& out,
@@ -1262,6 +1392,12 @@ bool read_range(const std::string&, std::uint64_t, std::uint64_t, std::string& o
     out.clear();
     total = 0;
     err   = "remote books are not supported on this platform";
+    return false;
+}
+
+bool http_get(const std::string&, std::string& out, int, std::size_t, std::string& err) {
+    out.clear();
+    err = "HTTP requests are not supported on this platform";
     return false;
 }
 

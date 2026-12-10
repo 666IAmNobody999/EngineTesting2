@@ -44,6 +44,15 @@ bool read_range(const std::string& url,
                 int                timeoutMs,
                 std::string&       err);
 
+// Simple HTTP(S) GET with Keep-Alive connection reuse (no Range header).
+// Reads up to maxBytes of an HTTP 200 response within timeoutMs.
+// Thread-safe with respect to concurrent calls.
+bool http_get(const std::string& url,
+              std::string&       out,
+              int                timeoutMs,
+              std::size_t        maxBytes,
+              std::string&       err);
+
 }  // namespace Stockfish::NetFetch
 
 #endif  // #ifndef NETFETCH_H_INCLUDED

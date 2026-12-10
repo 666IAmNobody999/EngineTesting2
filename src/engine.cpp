@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "bitboard.h"
+#include "cloudegtb.h"
 #include "evaluate.h"
 #include "movegen.h"
 #include "misc.h"
@@ -850,6 +851,12 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add("Knowledge Mode",
                 Option("BestMove var BestMove var Normal var FullyRandom", "BestMove"));
 
+    // Non-blocking cloud endgame tablebase (ChessDB querybest&endgame=1&learn=0).
+    // Automatically filtered by endgame material, time control, Attack Mode, and
+    // strength-handicap options.
+    options.add("EGTB Support", Option(true));
+    options.add("EGTB Metric", Option("DTM var DTM var DTC", "DTM"));
+
     options.add(  //
       "EvalFile", Option(EvalFileDefaultName " var " EvalFileDefaultName, EvalFileDefaultName,
                          [this](const Option&) {
@@ -973,6 +980,50 @@ void Engine::go(Search::LimitsType& limits) {
         const u64 n = Search::Skill::human_nodes(elo);
         if (!limits.nodes || limits.nodes > n)
             limits.nodes = n;
+    }
+
+    // Non-blocking Cloud EGTB query (runs in parallel with search, never blocks).
+    limits.egtbGen    = 0;
+    limits.egtbUseDTC = false;
+    if (bool(options["EGTB Support"]) && !limits.forceImproved && !limits.depth && !limits.nodes
+        && !limits.mate && int(options["Skill Level"]) >= 20
+        && !bool(options["UCI_LimitStrength"]) && options["TianTian Skill Level"] == "None")
+    {
+        const auto attackMode = Search::Attack::parse(options);
+        if (attackMode == Search::AttackMode::BEST_MOVE
+            || attackMode == Search::AttackMode::BARE_KING)
+        {
+            const Color     us        = pos.side_to_move();
+            const bool      fixedMove = limits.movetime > 0
+                                     || (limits.movestogo == 1 && limits.time[us] > 0);
+            const TimePoint fixedTime = limits.movetime > 0 ? limits.movetime : limits.time[us];
+            const bool      timedGame =
+              !fixedMove && limits.use_time_management() && limits.time[us] > 0;
+            const bool analysis =
+              limits.infinite
+              || (!limits.use_time_management() && !limits.movetime && !limits.depth
+                  && !limits.nodes && !limits.mate);
+
+            const bool timeDisallowed =
+              (fixedMove && fixedTime < 1000)
+              || (timedGame
+                  && ((gameBaseTime <= 60000 && limits.inc[us] < 1000)
+                      || (limits.time[us] < 1000 && limits.inc[us] < 1000)));
+
+            if ((analysis || fixedMove || timedGame || limits.ponderMode) && !timeDisallowed
+                && CloudEGTB::eligible_material(pos))
+            {
+                const bool nearSixty = RuleConfig::rule60Limit < RuleConfig::RULE60_UNLIMITED
+                                    && (RuleConfig::rule60Limit - pos.rule60_count()) <= 30;
+                const bool useDTC = (options["EGTB Metric"] == "DTC")
+                                 || attackMode == Search::AttackMode::BARE_KING
+                                 || RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN
+                                 || nearSixty;
+                limits.egtbRuleBans = CloudEGTB::collect_rule_bans(pos, limits.banmoves);
+                limits.egtbUseDTC   = useDTC;
+                limits.egtbGen      = CloudEGTB::start_query(pos, useDTC, limits.egtbRuleBans);
+            }
+        }
     }
 
     threads.start_thinking(pos, states, limits);

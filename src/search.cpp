@@ -28,8 +28,10 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <utility>
 
+#include "cloudegtb.h"
 #include "evaluate.h"
 #include "history.h"
 #include "misc.h"
@@ -207,24 +209,32 @@ void Search::Worker::start_searching() {
 
     main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
                             main_manager()->originalTimeAdjust);
+    main_manager()->egtbMove   = Move::none();
+    main_manager()->egtbLogged = false;
     tt.new_search();
     main_manager()->updates.onStart();
 
     if (rootMoves.empty())
     {
+        CloudEGTB::cancel(limits.egtbGen);
         main_manager()->updates.onUpdateNoMoves({0, {-VALUE_MATE, rootPos}});
         main_manager()->updates.onBestmove(UCIEngine::move(Move::none()), "");
         return;
     }
 
-    // Main thread starts non-main threads, and begins own search
-    threads.start_searching();
-    bool uciPvSent;
-    do  // Avoid_Sixty_Move_Draw: once more for each tier that is skipped
+    // Check for an instant cached Cloud EGTB hit before starting helper threads.
+    main_manager()->poll_cloud_egtb(*this);
+    bool uciPvSent = false;
+    if (!threads.stop)
     {
-        sixtyRestart = false;
-        uciPvSent    = iterative_deepening();
-    } while (sixtyRestart);
+        // Main thread starts non-main threads, and begins own search
+        threads.start_searching();
+        do  // Avoid_Sixty_Move_Draw: once more for each tier that is skipped
+        {
+            sixtyRestart = false;
+            uciPvSent    = iterative_deepening();
+        } while (sixtyRestart);
+    }
 
     // When we reach the maximum depth, we can arrive here without a raise of
     // threads.stop. However, if we are pondering or in an infinite search,
@@ -232,7 +242,13 @@ void Search::Worker::start_searching() {
     // GUI sends a "stop" or "ponderhit" command. We therefore simply wait here
     // until the GUI sends one of those commands.
     while (!threads.stop && (main_manager()->ponder || limits.infinite))
-    {}
+    {
+        if (limits.egtbGen && !main_manager()->egtbLogged)
+        {
+            main_manager()->poll_cloud_egtb(*this);
+            std::this_thread::yield();
+        }
+    }
 
     // Stop the threads if not already stopped (also raise the stop if "ponderhit"
     // just reset threads.ponder).
@@ -241,11 +257,33 @@ void Search::Worker::start_searching() {
     // Wait until all threads have finished
     threads.wait_for_search_finished();
 
+    // One final non-blocking poll in case the EGTB reply arrived just as search ended.
+    main_manager()->poll_cloud_egtb(*this);
+    CloudEGTB::cancel(limits.egtbGen);
+
     // When playing in 'nodes as time' mode, subtract the searched nodes from
     // the available ones before exiting.
     if (limits.npmsec)
         main_manager()->tm.advance_nodes_time(threads.nodes_searched()
                                               - limits.inc[rootPos.side_to_move()]);
+
+    // Cloud EGTB hit in normal play (not go infinite, MultiPV == 1): play the
+    // verified EGTB move directly, preserving any TT ponder move.
+    if (main_manager()->egtbMove != Move::none() && !limits.infinite
+        && usize(options["MultiPV"]) == 1)
+    {
+        const Move egtbMv = main_manager()->egtbMove;
+        RootMove   egtbRm(egtbMv);
+        if (auto it = std::find(rootMoves.begin(), rootMoves.end(), egtbMv); it != rootMoves.end())
+            egtbRm = *it;
+        if (egtbRm.pv.size() == 1)
+            egtbRm.extract_ponder_from_tt(tt, rootPos);
+        std::string ponder;
+        if (egtbRm.pv.size() > 1)
+            ponder = UCIEngine::move(egtbRm.pv[1]);
+        main_manager()->updates.onBestmove(UCIEngine::move(egtbMv), ponder);
+        return;
+    }
 
     Worker* bestThread = this;
     Skill   skill =
@@ -3333,6 +3371,48 @@ void update_quiet_histories(
 
 // Function to detect when we are out of available time and stop the search,
 // and to print debug info.
+void SearchManager::poll_cloud_egtb(Search::Worker& worker) {
+    if (!worker.limits.egtbGen || egtbLogged)
+        return;
+
+    std::string moveStr;
+    bool        fromCache = false;
+    if (!CloudEGTB::poll_result(worker.limits.egtbGen, moveStr, fromCache))
+        return;
+
+    egtbLogged = true;
+    if (moveStr.empty())
+        return;
+
+    // Reject if the move is locally banned by repetition/perpetual rules.
+    const auto& bans = worker.limits.egtbRuleBans;
+    if (std::find(bans.begin(), bans.end(), moveStr) != bans.end())
+        return;
+
+    // Match against worker.rootMoves (already legal and filtered by searchmoves/banmoves),
+    // avoiding any mutation or read of worker.rootPos while mid-search.
+    Move found = Move::none();
+    for (const auto& rm : worker.rootMoves)
+        if (!rm.pv.empty() && UCIEngine::move(rm.pv[0]) == moveStr)
+        {
+            found = rm.pv[0];
+            break;
+        }
+    if (found == Move::none())
+        return;
+
+    sync_cout << "info string CloudEGTB (" << (worker.limits.egtbUseDTC ? "DTC" : "DTM")
+              << (fromCache ? ", cache" : "") << "): " << moveStr << sync_endl;
+
+    // In go infinite or MultiPV > 1: log the hint only, do not interrupt analysis.
+    if (worker.limits.infinite || usize(worker.options["MultiPV"]) > 1)
+        return;
+
+    egtbMove = found;
+    if (!ponder)
+        worker.threads.stop = true;
+}
+
 void SearchManager::check_time(Search::Worker& worker) {
 
     if (--callsCnt > 0)
@@ -3340,6 +3420,9 @@ void SearchManager::check_time(Search::Worker& worker) {
 
     // When using nodes, ensure checking rate is not lower than 0.1% of nodes
     callsCnt = worker.limits.nodes ? std::min(512, int(worker.limits.nodes / 1024)) : 512;
+
+    if (worker.limits.egtbGen)
+        poll_cloud_egtb(worker);
 
     static TimePoint lastInfoTime = now();
 
@@ -3363,7 +3446,8 @@ void SearchManager::check_time(Search::Worker& worker) {
     if (ponder)
         return;
 
-    if ((worker.limits.use_time_management() && (elapsed > tm.maximum() || stopOnPonderhit))
+    if (egtbMove != Move::none()
+        || (worker.limits.use_time_management() && (elapsed > tm.maximum() || stopOnPonderhit))
         || (worker.limits.movetime && elapsed >= worker.limits.movetime)
         || (worker.limits.nodes && worker.threads.nodes_searched() >= worker.limits.nodes))
         worker.threads.stop = true;
