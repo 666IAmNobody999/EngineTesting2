@@ -247,23 +247,9 @@ class AffineTransformSparseInput {
     #else
         static_assert(InputDimensions % 256 == 0);
 
-        auto pop_lsb_u64 = [](u64& b) -> isize {
-            assert(b);
-        #if defined(_MSC_VER)
-            unsigned long idx;
-            _BitScanForward64(&idx, b);
-            b &= b - 1;
-            return isize(idx);
-        #else
-            const isize idx = isize(__builtin_ctzll(b));
-            b &= b - 1;
-            return idx;
-        #endif
-        };
-
         for (IndexType k = 0; k < InputDimensions / 256; ++k)
         {
-            u64   bits = nnzInfo.bitset[k];
+            u128  bits = load_as<u64>(nnzInfo.bitset + k * 8);
             isize base = k * 64;
 
             auto* base_addr    = input + base * sizeof(i32);
@@ -286,7 +272,7 @@ class AffineTransformSparseInput {
         #if defined(USE_AVXVNNI)
             while (bits)
             {
-                const isize   i0   = pop_lsb_u64(bits);
+                const isize   i0   = pop_lsb(bits);
                 const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
                 const auto    col0 = reinterpret_cast<const invec_t*>(
                   &weights_base[i0 * OutputDimensions * ChunkSize]);
@@ -298,7 +284,7 @@ class AffineTransformSparseInput {
                     break;
                 }
 
-                const isize   i1   = pop_lsb_u64(bits);
+                const isize   i1   = pop_lsb(bits);
                 const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
                 const auto    col1 = reinterpret_cast<const invec_t*>(
                   &weights_base[i1 * OutputDimensions * ChunkSize]);
@@ -312,7 +298,7 @@ class AffineTransformSparseInput {
         #elif defined(USE_NEON_DOTPROD)
             while (bits)
             {
-                const isize i0 = pop_lsb_u64(bits);
+                const isize i0 = pop_lsb(bits);
                 if (!bits)
                 {
                     const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
@@ -323,7 +309,7 @@ class AffineTransformSparseInput {
                     break;
                 }
 
-                const isize i1 = pop_lsb_u64(bits);
+                const isize i1 = pop_lsb(bits);
                 if (!bits)
                 {
                     const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
@@ -340,7 +326,7 @@ class AffineTransformSparseInput {
                     break;
                 }
 
-                const isize   i2   = pop_lsb_u64(bits);
+                const isize   i2   = pop_lsb(bits);
                 const invec_t in0  = vec_load_32(base_addr + i0 * sizeof(i32));
                 const invec_t in1  = vec_load_32(base_addr + i1 * sizeof(i32));
                 const invec_t in2  = vec_load_32(base_addr + i2 * sizeof(i32));
@@ -360,7 +346,7 @@ class AffineTransformSparseInput {
         #else
             while (bits)
             {
-                isize       i          = pop_lsb_u64(bits);
+                isize       i          = pop_lsb(bits);
                 const auto* input_addr = base_addr + i * sizeof(i32);
                 auto        col =
                   reinterpret_cast<const invec_t*>(&weights_base[i * OutputDimensions * ChunkSize]);
@@ -408,18 +394,10 @@ class AffineTransformSparseInput {
         {
             const auto* x     = reinterpret_cast<const __m128i*>(input + base);
             const auto  pairs = _mm_packs_epi16(_mm_load_si128(x), _mm_load_si128(x + 1));
-            u64 bits = u16(~_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, zero)));
+            u128        bits  = u16(~_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, zero)));
             while (bits)
             {
-            #if defined(_MSC_VER)
-                unsigned long idx;
-                _BitScanForward64(&idx, bits);
-                bits &= bits - 1;
-                const IndexType i = base + 2 * IndexType(idx);
-            #else
-                const IndexType i = base + 2 * IndexType(__builtin_ctzll(bits));
-                bits &= bits - 1;
-            #endif
+                const IndexType i    = base + 2 * pop_lsb(bits);
                 const u32       pair = load_as<u16>(input + i);
                 const auto      in   = _mm_set1_epi32((pair & 0xff) | ((pair & 0xff00) << 8));
                 const auto* row = reinterpret_cast<const __m128i*>(&weights[i * OutputDimensions]);

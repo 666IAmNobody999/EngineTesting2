@@ -108,32 +108,14 @@ struct NNZInfo {
     usize count = 0;
     u16   nnz[Dimensions];  // indices of non-zero chunks
 #else
-    // Packed 64-bit words to avoid store-to-load forwarding stalls in fc_0
-    alignas(8) u64 bitset[(Dimensions + 255) / 256];
+    // Each 8-bit chunk
+    alignas(8) u8 bitset[(Dimensions + 31) / 32];
 
     struct NNZCursor {
-        u64* out;
-        u64  acc   = 0;
-        int  shift = 0;
+        u8* out;
 
         NNZCursor(NNZInfo& info, bool perspective) {
-            out = info.bitset + perspective * (Dimensions / 512);
-        }
-
-        ~NNZCursor() {
-            if (shift)
-                *out = acc;
-        }
-
-        void push_bits(u64 mask, int width) {
-            acc |= mask << shift;
-            shift += width;
-            if (shift == 64)
-            {
-                *out++ = acc;
-                acc    = 0;
-                shift  = 0;
-            }
+            out = info.bitset + perspective * Dimensions / 64;
         }
 
     #if (defined(USE_SSSE3) || defined(USE_LSX) || defined(USE_LASX) || (USE_NEON >= 8))
@@ -153,25 +135,26 @@ struct NNZInfo {
               vtrn1q_u16(vreinterpretq_u16_u32(t1), vreinterpretq_u16_u32(t2));
             const uint16x8_t bits = vandq_u16(packed, vld1q_u16(Mask8));
 
-            push_bits(u8(vaddvq_u16(bits)), 8);
+            *out++ = vaddvq_u16(bits);
         #elif defined(__wasm__)
             __m128i packed = _mm_packus_epi32(neurons1, neurons2);
             packed         = _mm_packs_epi16(packed, packed);
-            push_bits(u8(~_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128()))), 8);
+            *out++         = ~_mm_movemask_epi8(_mm_cmpeq_epi8(packed, _mm_setzero_si128()));
         #else
             auto m1 = vec_nnz(neurons1);
             auto m2 = vec_nnz(neurons2);
 
-            if constexpr (sizeof(neurons1) == 16)
+            if (sizeof(neurons1) == 16)
             {
-                push_bits(u64(u8(m1 + (m2 << 4))), 8);
+                *out++ = m1 + (m2 << 4);
             }
             else
             {
-                constexpr int bitsPerVec = int(sizeof(neurons1) / 4);
-                constexpr u64 vecMask    = (u64(1) << bitsPerVec) - 1;
-                push_bits((u64(m1) & vecMask) | ((u64(m2) & vecMask) << bitsPerVec),
-                          2 * bitsPerVec);
+                usize bytes = sizeof(neurons1) / 32;
+                memcpy(out, &m1, bytes);
+                out += bytes;
+                memcpy(out, &m2, bytes);
+                out += bytes;
             }
         #endif
         }

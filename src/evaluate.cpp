@@ -60,9 +60,7 @@ Value scale_evaluation(Value nnue, const Position& pos) {
     // configured limit (2 * limit + 4, i.e. the upstream 244 for rule 120) and the
     // counter is clamped so that a disabled Sixty Move Rule saturates at ~50%
     // instead of running past 100% and flipping the sign.
-    const int evalDiv = RuleConfig::rule60EvalDiv;
-    const int c       = std::min(pos.rule60_count(), RuleConfig::rule60KeyCap);
-    v -= (evalDiv == 244) ? (v * c / 244) : (v * c / evalDiv);
+    v -= v * std::min(pos.rule60_count(), RuleConfig::rule60KeyCap) / RuleConfig::rule60EvalDiv;
 
     // Guarantee that the evaluation does not hit the mate range
     v = std::clamp(v, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
