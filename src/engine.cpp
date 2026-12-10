@@ -144,6 +144,33 @@ Move book_move(const Position& pos, int maxDepth, u64 persona) {
     return moves[n - 1];
 }
 
+// DoubleIronSlider (双铁滑车模式): behaves identically to BestMove everywhere,
+// except on the 3 exact Red opening positions of the Double Iron Slider gambit:
+//   1. 車一進一 (i0i1)
+//   1... 炮8進7 (h7h0) -> 2. 車九進一 (a0a1)
+//   2... 炮2進7 (b7b0) -> 3. 炮八進二 (b2b4)
+// If Black deviates at any step, or after ply 4, falls back to normal BestMove.
+Move double_iron_slider_move(const Position& pos) {
+    if (pos.side_to_move() != WHITE)
+        return Move::none();
+
+    const std::string      fen = pos.fen();
+    const auto             sp  = fen.find(' ');
+    const std::string_view board(fen.data(), sp == std::string::npos ? fen.size() : sp);
+
+    Move m = Move::none();
+    if (board == "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR")
+        m = Move(SQ_I0, SQ_I1);  // 車一進一
+    else if (board == "rnbakabnr/9/1c7/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/8R/RNBAKABc1")
+        m = Move(SQ_A0, SQ_A1);  // 車九進一
+    else if (board == "rnbakabnr/9/9/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/R7R/1cBAKABc1")
+        m = Move(SQ_B2, SQ_B4);  // 炮八進二
+
+    if (m && MoveList<ALL>(pos).contains(m))
+        return m;
+    return Move::none();
+}
+
 // EngineKnowledge.bin: an external opening book converted from an XQB book (see
 // tools/xqb2knowledge), used at full strength. Little endian: a 16 byte header
 // ("HSEK", u32 version 1, u64 count), then records of 24 bytes sorted by key and
@@ -666,11 +693,11 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // Search Algorithm: no UCI option, chosen for every go by
     // Engine::choose_search_algorithm().
 
-    // Attack Mode: Best Move (normal) / Bare King / Forced Draw. The shaped values
+    // Attack Mode: Best Move (normal) / Bare King / Forced Draw / DoubleIronSlider. The shaped values
     // of Bare King live in the transposition table, so switching modes clears it.
     options.add(  //
       "Attack Mode",
-      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw var IronPawn",
+      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
              "BestMove",
              [this](const Option& o) {
                  Search::Attack::killerFull = false;
@@ -737,6 +764,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                  // all four switch Sixty Move Rule on. YiTianRule completely disables
                  // Sixty Move Rule (弈天需手动提和，超过 120 步继续走时若开启会令所有
                  // 非吃子着法被判和而送子；400 步总步数上限仍保留)。
+                 inRuleCoupling = true;
                  if (RuleConfig::repetitionRule == RR::ASIAN
                      || RuleConfig::repetitionRule == RR::SKY
                      || RuleConfig::repetitionRule == RR::CHINESE
@@ -746,13 +774,15 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                      const char* rule60Ply =
                        RuleConfig::repetitionRule == RR::QIZHE ? "80" : "120";
 
-                     if (auto it = options.options_map.find("Rule60MaxPly");
-                         it != options.options_map.end())
-                         it->second = std::string(rule60Ply);
+                     if (!rule60MaxPlyExplicit)
+                         if (auto it = options.options_map.find("Rule60MaxPly");
+                             it != options.options_map.end())
+                             it->second = std::string(rule60Ply);
 
-                     if (auto it = options.options_map.find("Sixty Move Rule");
-                         it != options.options_map.end())
-                         it->second = std::string("true");
+                     if (!sixtyMoveRuleExplicit)
+                         if (auto it = options.options_map.find("Sixty Move Rule");
+                             it != options.options_map.end())
+                             it->second = std::string("true");
                  }
                  else if (RuleConfig::repetitionRule == RR::YITIAN)
                  {
@@ -760,6 +790,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                          it != options.options_map.end())
                          it->second = std::string("false");
                  }
+                 inRuleCoupling = false;
 
                  RuleConfig::refresh_rule60();
                  search_clear();
@@ -789,22 +820,26 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
 #ifdef HS_YITIAN_EDITION
-      "Sixty Move Rule", Option(false, [](const Option& o) {
+      "Sixty Move Rule", Option(false, [this](const Option& o) {
 #else
-      "Sixty Move Rule", Option(true, [](const Option& o) {
+      "Sixty Move Rule", Option(true, [this](const Option& o) {
 #endif
           // The natural-move draw defaults on for non-YiTian rules and can be
           // freely toggled by the GUI; YiTianRule always forces it off in
           // RuleConfig::refresh_rule60() even if a GUI re-sends true.
+          if (!inRuleCoupling)
+              sixtyMoveRuleExplicit = true;
           RuleConfig::sixtyMoveRule = int(o) != 0;
           RuleConfig::refresh_rule60();
           return std::nullopt;
       }));
 
     options.add(  //
-      "Rule60MaxPly", Option(120, 80, 150, [](const Option& o) {
+      "Rule60MaxPly", Option(120, 80, 150, [this](const Option& o) {
           // Defaults to rule120 for every rule (80 for QiZheRule); freely
           // adjustable between 80 and 150 plies.
+          if (!inRuleCoupling)
+              rule60MaxPlyExplicit = true;
           RuleConfig::rule60MaxPly = int(o);
           RuleConfig::refresh_rule60();
           return std::nullopt;
@@ -936,7 +971,11 @@ void Engine::go(Search::LimitsType& limits) {
         // and the file exists.
         Move       m          = Move::none();
         const auto attackMode = Search::Attack::parse(options);
-        if (const int maxDepth = book_max_depth(options))
+        if (options["Attack Mode"] == "DoubleIronSlider")
+            m = double_iron_slider_move(pos);
+        if (m)
+            ;  // Forced DoubleIronSlider opening move takes precedence over books
+        else if (const int maxDepth = book_max_depth(options))
             m = book_move(pos, maxDepth, persona_seed(options));
         else if (bool(options["EngineKnowledge"])
                  && attackMode != Search::AttackMode::FORCED_DRAW

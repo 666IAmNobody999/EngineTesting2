@@ -665,9 +665,11 @@ void UCIEngine::setoption(std::istringstream& is) {
 }
 
 void UCIEngine::setoption_ucci(const std::string& rawName, const std::string& rawValue) {
-    std::string name  = rawName;
-    std::string value = rawValue;
-    std::replace(name.begin(), name.end(), '_', ' ');
+    auto&       options = engine.get_options();
+    std::string name    = rawName;
+    std::string value   = rawValue;
+    if (!options.count(name))
+        std::replace(name.begin(), name.end(), '_', ' ');
     const std::string lname = to_lower(name);
 
     // UCCI 布尔值可能是 on/off
@@ -694,7 +696,6 @@ void UCIEngine::setoption_ucci(const std::string& rawName, const std::string& ra
     else if (lname == "ponder")
         name = "Ponder";
 
-    auto& options = engine.get_options();
     if (options.count(name))
     {
         std::istringstream uci_is("name " + name + (value.empty() ? "" : " value " + value));

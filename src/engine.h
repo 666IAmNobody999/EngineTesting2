@@ -155,6 +155,12 @@ class Engine {
     // mid-game immediately recomputes the iron pawn state without waiting for a new position.
     std::string              lastFen;
     std::vector<std::string> lastMoves;
+
+    // Track explicit user/GUI setoption calls for Sixty Move Rule and Rule60MaxPly
+    // so that Repetition Rule coupling on engine reload never overwrites them.
+    bool sixtyMoveRuleExplicit = false;
+    bool rule60MaxPlyExplicit  = false;
+    bool inRuleCoupling        = false;
 };
 
 }  // namespace Stockfish
