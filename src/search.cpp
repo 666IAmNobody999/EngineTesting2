@@ -596,7 +596,8 @@ bool Search::Worker::iterative_deepening() {
 
             // Start with a small aspiration window and, in the case of a fail
             // high/low, enlarge the window progressively.
-            int failedHighCnt = 0;
+            int  failedHighCnt = 0;
+            bool hadFailHigh   = false;
             if (!pvIdx)
                 failHighRecovery = std::max(0, failHighRecovery - 2);
             while (true)
@@ -627,9 +628,10 @@ bool Search::Worker::iterative_deepening() {
                 // the last fully verified best move unless that move was losing.
                 if (threads.stop)
                 {
-                    if (!pvIdx && (failedHighCnt > 0 || rootMoves[0].inexactLower)
+                    if (!pvIdx && (hadFailHigh || rootMoves[0].inexactLower)
                         && !lastBestMovePV.empty() && !rootMoves[0].pv.empty()
                         && rootMoves[0].pv[0] != lastBestMovePV[0]
+                        && !is_win(rootMoves[0].score)
                         && !is_loss(lastBestMoveScore)
                         && !rootPos.see_ge(rootMoves[0].pv[0], -300))
                         abortedFailHighSac = true;
@@ -659,6 +661,7 @@ bool Search::Worker::iterative_deepening() {
                     alpha = std::max(beta - delta, alpha);
                     beta  = std::min(bestValue + delta, VALUE_INFINITE);
                     ++failedHighCnt;
+                    hadFailHigh = true;
                 }
                 else
                     break;

@@ -1765,6 +1765,7 @@ int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
 
     Position scratch;
     std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, filter));
+    std::memset((void*) &scratch.filter, 0, sizeof(scratch.filter));
     std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
 
     int n = 0;
