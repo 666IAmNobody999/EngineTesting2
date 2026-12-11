@@ -733,7 +733,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     //    game without increment, or in analysis;
     //  * Forced Draw: never.
     options.add(  //
-      "Avoid_Sixty_Move_Draw", Option(false));
+      "Avoid_Sixty_Move_Draw", Option(true));
 
     options.add(  //
       "Repetition Rule",
@@ -933,10 +933,27 @@ void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
     verify_network();
 
-    if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN)
+    if (RuleConfig::sixtyMoveRule && !limits.forceImproved)
     {
-        const int prevLimit = RuleConfig::rule60Limit;
-        RuleConfig::refresh_rule60(pos.rule60_count());
+        constexpr int SixtyAdvantageCp = 150;
+        const int     prevLimit        = RuleConfig::rule60Limit;
+        const int     r60              = pos.rule60_count();
+        const int     maxPly           = std::max(1, RuleConfig::rule60MaxPly);
+        const Value   prev             = threads.main_manager()->bestPreviousScore;
+
+        // Near the natural-move limit (last 40 plies), suppress the natural-move
+        // draw only in equal/slight-edge endgames (0 <= score < 150 cp): winning
+        // side (>= 150 cp) pushes before the limit, and any side below 0 cp keeps
+        // the 120-ply draw active so it can fight to hold a draw.
+        const int  prevCp   = prev != VALUE_INFINITE && !is_decisive(prev)
+                                ? UCIEngine::to_cp_normalized(prev, pos)
+                                : SixtyAdvantageCp;
+        const bool suppress = r60 >= maxPly - 40 && prevCp >= 0 && prevCp < SixtyAdvantageCp;
+
+        RuleConfig::refresh_rule60(r60);
+        if (suppress)
+            RuleConfig::rule60Limit = RuleConfig::RULE60_UNLIMITED;
+
         if (RuleConfig::rule60Limit != prevLimit)
             tt.clear(threads);
     }
@@ -1230,9 +1247,15 @@ void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
     if (RuleConfig::rule60Limit >= RuleConfig::RULE60_UNLIMITED || left > SixtyWindow || left < 1)
         return;
 
-    const Value prev = threads.main_manager()->bestPreviousScore;
-    if (prev != VALUE_INFINITE && is_win(prev))
-        return;
+    constexpr int SixtyMinAdvantageCp = 150;
+    const Value   prev                = threads.main_manager()->bestPreviousScore;
+    if (prev != VALUE_INFINITE)
+    {
+        if (is_win(prev))
+            return;
+        if (UCIEngine::to_cp_normalized(prev, pos) < SixtyMinAdvantageCp)
+            return;
+    }
 
     auto material = [&](Color c) {
         Value    v = VALUE_ZERO;
