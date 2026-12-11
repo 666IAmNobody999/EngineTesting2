@@ -95,7 +95,7 @@ extern int    rule60EvalDiv;
 extern int    checkCap;
 // Start value of StateInfo::check10 so that "> 10" still means "beyond checkCap".
 inline i16 check_base() { return i16(10 - checkCap); }
-void          refresh_rule60();
+void          refresh_rule60(int rootRule60 = 0);
 
 inline bool chinese_like() {
     return repetitionRule == RepetitionRule::CHINESE || repetitionRule == RepetitionRule::SKY;

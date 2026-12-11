@@ -768,9 +768,10 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                  if (RuleConfig::repetitionRule == RR::ASIAN
                      || RuleConfig::repetitionRule == RR::SKY
                      || RuleConfig::repetitionRule == RR::CHINESE
-                     || RuleConfig::repetitionRule == RR::QIZHE)
+                     || RuleConfig::repetitionRule == RR::QIZHE
+                     || RuleConfig::repetitionRule == RR::YITIAN)
                  {
-                     // QiZheRule（棋者象棋）：自然著限 40 回合，即 80 步。
+                     // QiZheRule（棋者象棋）：自然著限 40 回合，即 80 步；其余默认 120 步。
                      const char* rule60Ply =
                        RuleConfig::repetitionRule == RR::QIZHE ? "80" : "120";
 
@@ -784,15 +785,9 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                              it != options.options_map.end())
                              it->second = std::string("true");
                  }
-                 else if (RuleConfig::repetitionRule == RR::YITIAN)
-                 {
-                     if (auto it = options.options_map.find("Sixty Move Rule");
-                         it != options.options_map.end())
-                         it->second = std::string("false");
-                 }
                  inRuleCoupling = false;
 
-                 RuleConfig::refresh_rule60();
+                 RuleConfig::refresh_rule60(pos.state() ? pos.rule60_count() : 0);
                  search_clear();
 
                  return std::nullopt;
@@ -819,18 +814,14 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
              }));
 
     options.add(  //
-#ifdef HS_YITIAN_EDITION
-      "Sixty Move Rule", Option(false, [this](const Option& o) {
-#else
       "Sixty Move Rule", Option(true, [this](const Option& o) {
-#endif
           // The natural-move draw defaults on for non-YiTian rules and can be
           // freely toggled by the GUI; YiTianRule always forces it off in
           // RuleConfig::refresh_rule60() even if a GUI re-sends true.
           if (!inRuleCoupling)
               sixtyMoveRuleExplicit = true;
           RuleConfig::sixtyMoveRule = int(o) != 0;
-          RuleConfig::refresh_rule60();
+          RuleConfig::refresh_rule60(pos.state() ? pos.rule60_count() : 0);
           return std::nullopt;
       }));
 
@@ -841,7 +832,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
           if (!inRuleCoupling)
               rule60MaxPlyExplicit = true;
           RuleConfig::rule60MaxPly = int(o);
-          RuleConfig::refresh_rule60();
+          RuleConfig::refresh_rule60(pos.state() ? pos.rule60_count() : 0);
           return std::nullopt;
       }));
 
@@ -941,6 +932,14 @@ std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth 
 void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
     verify_network();
+
+    if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN)
+    {
+        const int prevLimit = RuleConfig::rule60Limit;
+        RuleConfig::refresh_rule60(pos.rule60_count());
+        if (RuleConfig::rule60Limit != prevLimit)
+            tt.clear(threads);
+    }
 
     std::string auth_msg;
     if (!HWIDLock::is_authorized(std::string(options["License Key"]), &auth_msg))
@@ -1358,6 +1357,14 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
 
         states->emplace_back();
         pos.do_move(m, states->back());
+    }
+
+    if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN)
+    {
+        const int prevLimit = RuleConfig::rule60Limit;
+        RuleConfig::refresh_rule60(pos.rule60_count());
+        if (RuleConfig::rule60Limit != prevLimit)
+            tt.clear(threads);
     }
 
     return std::nullopt;

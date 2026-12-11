@@ -61,11 +61,7 @@ RepetitionRule repetitionRule  = RepetitionRule::ASIAN;
 DrawRule       drawRule        = DrawRule::NONE;
 int            mateThreatDepth = 1;
 bool           skySearchChase  = false;
-#ifdef HS_YITIAN_EDITION
-bool           sixtyMoveRule   = false;
-#else
 bool           sixtyMoveRule   = true;
-#endif
 int            rule60MaxPly    = 120;
 bool           ironPawnMode    = false;
 int            rule60Limit     = 120;
@@ -77,12 +73,14 @@ int            rule60EvalDiv   = 244;
 // per-side counters start at 10 - checkCap (see check_base()).
 int            checkCap        = 10;
 
-void refresh_rule60() {
-    // YiTianRule：弈天棋缘需手动提和，挂机对局常超过 120 步，故完全关闭自然限著
-    // （仍保留 400 步总步数自动判和），防止 120 步后所有非吃子着法被判和而送子。
-    const bool enabled = sixtyMoveRule && repetitionRule != RepetitionRule::YITIAN;
+void refresh_rule60(int rootRule60) {
+    // YiTianRule：弈天棋缘 120 步自然限著需手动提和。未达限步前正常启用，
+    // 若对局到达或超过限步仍继续（如挂机对局），则自动关闭自然限著以正常行棋、
+    // 防止送子；一旦发生吃子使计数归零，下一手自动恢复。
     const int  maxPly  = std::max(1, rule60MaxPly);
-    rule60Limit        = enabled ? maxPly : RULE60_UNLIMITED;
+    const bool enabled =
+      sixtyMoveRule && (repetitionRule != RepetitionRule::YITIAN || rootRule60 < maxPly);
+    rule60Limit = enabled ? maxPly : RULE60_UNLIMITED;
     // With the rule off keep the upstream rule-120 shape for the TT buckets and the
     // evaluation damping instead of letting the counter run away.
     rule60KeyCap  = enabled ? maxPly : 120;
@@ -352,9 +350,12 @@ std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* s
     // 3-4. Halfmove clock and fullmove number
     ss >> std::skipws >> st->rule60 >> gamePly;
 
-    // With the Sixty Move Rule off any counter is acceptable (the game simply goes
-    // on); with it on, a position at or beyond the limit is already over.
-    if (st->rule60 < 0 || st->rule60 >= RuleConfig::rule60Limit)
+    // With the Sixty Move Rule off (or YiTianRule where the 120-ply draw is manual)
+    // any non-negative counter is acceptable; with it on, a position at or beyond
+    // the limit is already over.
+    if (st->rule60 < 0
+        || (RuleConfig::repetitionRule != RuleConfig::RepetitionRule::YITIAN
+            && st->rule60 >= RuleConfig::rule60Limit))
         return PositionSetError("Unsupported position. Rule60 counter out of range.");
 
     if (gamePly < 0 || gamePly > 100000)
