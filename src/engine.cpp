@@ -1072,7 +1072,6 @@ void Engine::go(Search::LimitsType& limits) {
                                     && (RuleConfig::rule60Limit - pos.rule60_count()) <= 30;
                 const bool useDTC = (options["EGTB Metric"] == "DTC")
                                  || attackMode == Search::AttackMode::BARE_KING
-                                 || RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN
                                  || nearSixty;
                 limits.egtbRuleBans = CloudEGTB::collect_rule_bans(pos, limits.banmoves);
                 limits.egtbUseDTC   = useDTC;
