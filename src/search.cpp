@@ -1260,15 +1260,22 @@ bool Search::Worker::iterative_deepening() {
             // HumanKiller: when a forced mate is found, intentionally miss it once
             // by picking the first non-mate PV candidate that still holds a safe
             // advantage (>= KillerMinSafeCp), then switch to full BestMove from
-            // the next move onward.
+            // the next move onward. If all searched PV lines (up to PV 6) are
+            // forced mates and mate has not yet been missed, pick the 6th PV line
+            // (staying in HumanKiller until a real miss occurs).
+            bool killerPickedMate = false;
             if (options["Attack Mode"] == "HumanKiller" && !Attack::killerFull
                 && !(mainThread && mainThread->ponder) && !limits.forceImproved)
             {
-                usize chosen   = 0;
-                int   chosenCp = 0;
+                usize       chosen   = 0;
+                int         chosenCp = 0;
+                const usize checkPV  = std::min(multiPV, Attack::HumanMultiPV);
+                bool        allMates = checkPV > 1;
                 for (usize i = 1; i < multiPV; ++i)
                 {
                     const Value v = mate_score(rootMoves[i]);
+                    if (i < checkPV && (v == -VALUE_INFINITE || !is_win(v)))
+                        allMates = false;
                     if (v == -VALUE_INFINITE || is_decisive(v))
                         continue;
                     const int cp = UCIEngine::to_cp_normalized(v, rootPos);
@@ -1298,9 +1305,37 @@ bool Search::Worker::iterative_deepening() {
                               << (chosen + 1) << ", " << chosenCp
                               << " cp), switched to BestMove mode" << sync_endl;
                 }
+                else if (allMates)
+                {
+                    const int bestPly = VALUE_MATE - best;
+                    const int limit   = lastMate > 0 ? std::max(lastMate - 2, bestPly) : MAX_PLY;
+
+                    usize pick = checkPV - 1;
+                    while (pick > 0 && VALUE_MATE - mate_score(rootMoves[pick]) > limit)
+                        --pick;
+
+                    RootMove& rm = rootMoves[pick];
+                    lastMate     = VALUE_MATE - mate_score(rm);
+                    if (pick)
+                    {
+                        if (rm.score == -VALUE_INFINITE || rm.inexactUpper)
+                        {
+                            rm.score = rm.uciScore = rm.previousScore;
+                            if (!rm.previousPV.empty())
+                                rm.pv = rm.previousPV;
+                            rm.unset_inexact();
+                        }
+                        std::swap(rootMoves[0], rm);
+                        uciPvSent = false;
+                    }
+                    killerPickedMate = true;
+                    sync_cout << "info string HumanKiller: all " << checkPV
+                              << " PVs are forced mates (chose PV " << (pick + 1) << ")"
+                              << sync_endl;
+                }
             }
 
-            if (!killerMissedNow)
+            if (!killerMissedNow && !killerPickedMate)
             {
                 static PRNG rng(u64(now()) | 1);
 
