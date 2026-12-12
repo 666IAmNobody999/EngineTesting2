@@ -229,6 +229,20 @@ struct PositionSetError: std::runtime_error {
 // pieces, side to move, hash keys, etc. Important methods are
 // do_move() and undo_move(), used by the search to update node info when
 // traversing the search tree.
+
+namespace FortressConfig {
+inline bool     active       = false;
+inline Color    trappedColor = BLACK;
+inline Bitboard cageBB       = 0;
+inline Bitboard barrierPawns = 0;
+inline int      trappedR     = 0;
+inline int      trappedN     = 0;
+inline int      trappedC     = 0;
+inline int      trappedB     = 0;
+
+void detect(const class Position& pos, bool analysisMode);
+}  // namespace FortressConfig
+
 class Position {
    public:
     static void init();
@@ -339,6 +353,7 @@ class Position {
     void put_piece(Piece pc, Square s, DirtyThreats* const dts = nullptr);
     void remove_piece(Square s, DirtyThreats* const dts = nullptr);
     void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);
+    void make_stripped_copy(Bitboard mask, Position& out, StateInfo& outSt) const;
 
    private:
     // Initialization helpers (used while setting up a position)

@@ -43,6 +43,25 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
                      Eval::NNUE::AccumulatorCaches& caches) {
 
     assert(!pos.checkers());
+    if (FortressConfig::active)
+    {
+        const Color    c    = FortressConfig::trappedColor;
+        const Bitboard cage = FortressConfig::cageBB;
+        if ((pos.pieces(~c, PAWN) & FortressConfig::barrierPawns) == FortressConfig::barrierPawns
+            && popcount(pos.pieces(c, ROOK) & cage) == FortressConfig::trappedR
+            && popcount(pos.pieces(c, KNIGHT) & cage) == FortressConfig::trappedN
+            && popcount(pos.pieces(c, CANNON) & cage) == FortressConfig::trappedC
+            && popcount(pos.pieces(c, BISHOP) & cage) == FortressConfig::trappedB)
+        {
+            Position  cleanPos;
+            StateInfo cleanSt;
+            pos.make_stripped_copy(pos.pieces(c) & cage, cleanPos, cleanSt);
+            thread_local Eval::NNUE::AccumulatorStack tmpAcc;
+            tmpAcc.reset();
+            Value nnue = network.evaluate(cleanPos, tmpAcc, caches);
+            return scale_evaluation(nnue, cleanPos);
+        }
+    }
     Value nnue = network.evaluate(pos, accumulators, caches);
     return scale_evaluation(nnue, pos);
 }

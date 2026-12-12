@@ -3280,4 +3280,115 @@ bool Position::pos_is_ok() const {
     return true;
 }
 
+
+namespace FortressConfig {
+
+static Bitboard ortho_adj(Bitboard b) {
+    return shift(b, NORTH) | shift(b, SOUTH) | shift(b, WEST) | shift(b, EAST);
+}
+
+static Bitboard quiet_dests(PieceType pt, Square s, Bitboard occ) {
+    Bitboard empty = ~occ;
+    if (pt == ROOK || pt == CANNON)
+        return attacks_bb(ROOK, s, occ) & empty;
+    if (pt == KNIGHT)
+        return attacks_bb(KNIGHT, s, occ) & empty;
+    if (pt == BISHOP)
+        return attacks_bb(BISHOP, s, occ) & empty;
+    return 0;
+}
+
+void detect(const Position& pos, bool analysisMode) {
+    active       = false;
+    cageBB       = 0;
+    barrierPawns = 0;
+    trappedR = trappedN = trappedC = trappedB = 0;
+
+    if (!analysisMode)
+        return;
+
+    const Bitboard occ = pos.pieces();
+
+    for (Color c : {WHITE, BLACK})
+    {
+        const Color opp = ~c;
+        if (pos.major_material(c) - pos.major_material(opp) < RookValue + KnightValue)
+            continue;
+
+        Bitboard cand    = pos.pieces(c, ROOK, KNIGHT, CANNON, BISHOP);
+        Bitboard trapped = 0;
+        Bitboard cage    = 0;
+
+        Bitboard b = cand;
+        while (b)
+        {
+            Square    s  = pop_lsb(b);
+            PieceType pt = type_of(pos.piece_on(s));
+            Bitboard  q1 = quiet_dests(pt, s, occ);
+            int       n1 = popcount(q1);
+            if (n1 == 0)
+            {
+                trapped |= square_bb(s);
+                cage    |= square_bb(s);
+            }
+            else if (n1 == 1)
+            {
+                Square   dst  = lsb(q1);
+                Bitboard occ2 = (occ ^ square_bb(s)) | square_bb(dst);
+                Bitboard q2   = quiet_dests(pt, dst, occ2);
+                if (popcount(q2) <= 2)
+                {
+                    trapped |= square_bb(s);
+                    cage    |= square_bb(s) | square_bb(dst);
+                }
+            }
+        }
+
+        int rCnt = popcount(trapped & pos.pieces(c, ROOK));
+        int nCnt = popcount(trapped & pos.pieces(c, KNIGHT));
+        int cCnt = popcount(trapped & pos.pieces(c, CANNON));
+        int bCnt = popcount(trapped & pos.pieces(c, BISHOP));
+        int tot  = rCnt + nCnt + cCnt + bCnt;
+        int maj  = rCnt + nCnt + cCnt;
+
+        if (tot < 5 || maj < 3 || rCnt < 1)
+            continue;
+
+        Bitboard bp = pos.pieces(opp, PAWN) & ortho_adj(cage);
+        if (!bp)
+            continue;
+
+        active       = true;
+        trappedColor = c;
+        cageBB       = cage;
+        barrierPawns = bp;
+        trappedR     = rCnt;
+        trappedN     = nCnt;
+        trappedC     = cCnt;
+        trappedB     = bCnt;
+        return;
+    }
+}
+
+}  // namespace FortressConfig
+
+void Position::make_stripped_copy(Bitboard mask, Position& out, StateInfo& outSt) const {
+    std::memcpy(static_cast<void*>(&out), static_cast<const void*>(this), sizeof(Position));
+    outSt          = *st;
+    outSt.previous = nullptr;
+    out.st         = &outSt;
+    while (mask)
+    {
+        Square s  = pop_lsb(mask);
+        Piece  pc = out.piece_on(s);
+        if (pc != NO_PIECE)
+        {
+            PieceType pt = type_of(pc);
+            if (pt == ROOK || pt == KNIGHT || pt == CANNON)
+                outSt.majorMaterial[color_of(pc)] -= PieceValue[pt];
+            out.remove_piece(s);
+        }
+    }
+}
+
 }  // namespace Stockfish
