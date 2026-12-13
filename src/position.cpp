@@ -939,6 +939,9 @@ void Position::do_move(Move                      m,
             st->minorPieceKey ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
     }
 
+    // Switch side before prefetching to get correct history entries
+    sideToMove = ~sideToMove;
+
     if (history)
     {
         prefetch(&history->pawn_entry(*this)[pc][to]);
@@ -974,8 +977,6 @@ void Position::do_move(Move                      m,
                                ? u8(std::min(ownPrev ? ownPrev->skyCheckRun + 1 : 1, 255))
                                : 0;
     st->skyMaybeRun = 0;
-
-    sideToMove = ~sideToMove;
 
     // Update king attacks used for fast check detection
     set_extra_bitboards();
