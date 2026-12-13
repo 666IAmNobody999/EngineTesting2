@@ -933,10 +933,18 @@ void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
     verify_network();
 
+    // Stop any in-flight search (e.g. ponder/infinite when a GUI sends `go`
+    // before `stop` finishes) and wait until all search threads are idle before
+    // mutating global rule/fortress state, clearing TT, or pinning cores.
+    threads.stop = true;
+    wait_for_search_finished();
+
     if (RuleConfig::sixtyMoveRule && !limits.forceImproved)
     {
         constexpr int SixtyAdvantageCp = 150;
+        constexpr int SixtyHysteresis  = 30;
         const int     prevLimit        = RuleConfig::rule60Limit;
+        const bool    wasSuppressed    = prevLimit >= RuleConfig::RULE60_UNLIMITED;
         const int     r60              = pos.rule60_count();
         const int     maxPly           = std::max(1, RuleConfig::rule60MaxPly);
         const Value   prev             = threads.main_manager()->bestPreviousScore;
@@ -944,11 +952,15 @@ void Engine::go(Search::LimitsType& limits) {
         // Near the natural-move limit (last 40 plies), suppress the natural-move
         // draw only in equal/slight-edge endgames (0 <= score < 150 cp): winning
         // side (>= 150 cp) pushes before the limit, and any side below 0 cp keeps
-        // the 120-ply draw active so it can fight to hold a draw.
+        // the 120-ply draw active so it can fight to hold a draw. Apply a small
+        // hysteresis band while already suppressed so boundary score noise does
+        // not repeatedly clear a large Hash table on consecutive moves.
         const int  prevCp   = prev != VALUE_INFINITE && !is_decisive(prev)
                                 ? UCIEngine::to_cp_normalized(prev, pos)
                                 : SixtyAdvantageCp;
-        const bool suppress = r60 >= maxPly - 40 && prevCp >= 0 && prevCp < SixtyAdvantageCp;
+        const int  loCp     = wasSuppressed ? -SixtyHysteresis : 0;
+        const int  hiCp     = wasSuppressed ? (SixtyAdvantageCp + SixtyHysteresis) : SixtyAdvantageCp;
+        const bool suppress = r60 >= maxPly - 40 && prevCp >= loCp && prevCp < hiCp;
 
         RuleConfig::refresh_rule60(r60);
         if (suppress)
@@ -1332,6 +1344,7 @@ void Engine::idle_other_pikafish() const {
 }
 
 void Engine::search_clear() {
+    threads.stop = true;
     wait_for_search_finished();
     idle_other_pikafish();
 
@@ -1388,14 +1401,6 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
         pos.do_move(m, states->back());
     }
 
-    if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN)
-    {
-        const int prevLimit = RuleConfig::rule60Limit;
-        RuleConfig::refresh_rule60(pos.rule60_count());
-        if (RuleConfig::rule60Limit != prevLimit)
-            tt.clear(threads);
-    }
-
     return std::nullopt;
 }
 
@@ -1430,6 +1435,9 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 }
 
 void Engine::resize_threads() {
+    threads.stop = true;
+    if (threads.num_threads() > 0)
+        wait_for_search_finished();
     threads.wait_for_search_finished();
     threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
                 updateContext);
@@ -1440,6 +1448,7 @@ void Engine::resize_threads() {
 }
 
 void Engine::set_tt_size(usize mb) {
+    threads.stop = true;
     wait_for_search_finished();
     tt.resize(mb, threads);
 }

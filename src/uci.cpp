@@ -641,6 +641,7 @@ void UCIEngine::benchmark(std::istream& args) {
 }
 
 void UCIEngine::setoption(std::istringstream& is) {
+    engine.stop();
     engine.wait_for_search_finished();
 
     // UCI : setoption name <id> [value <x>]
