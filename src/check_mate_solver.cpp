@@ -1,8 +1,10 @@
 /*
   Analysis-only consecutive-check mate solver.
-  Uses iterative-deepening checking-only AND-OR search with a 4-way TT keyed by
-  raw board Zobrist key (StateInfo::key), followed by an independent full
-  proof-tree verifier ensuring zero repetitions and rule60 compliance.
+  Uses iterative-deepening checking-only AND-OR search with a compact 8-byte
+  4-way TT (8.38M entries in 64 MB) keyed by raw board Zobrist key
+  (StateInfo::key), dedicated legal check generation, staged evasion bounds,
+  and an independent full proof-tree verifier ensuring zero repetitions and
+  rule60 compliance.
 */
 
 #include "check_mate_solver.h"
@@ -20,6 +22,8 @@
 #include <windows.h>
 #endif
 
+#include "attacks.h"
+#include "bitboard.h"
 #include "movegen.h"
 #include "position.h"
 
@@ -27,23 +31,101 @@ namespace Stockfish {
 
 namespace {
 
-constexpr int      MAX_SOLVER_PLY  = 119;  // up to 60-move consecutive-check mate
-constexpr int      MAX_VERIFY_PLY  = 130;
-constexpr uint64_t MAX_SOLVER_NODES = 80000000ULL;
-constexpr size_t   TT_BUCKETS      = 1ULL << 20;  // 4M entries (~64 MB), allocated only when triggered
-constexpr size_t   TT_MASK         = TT_BUCKETS - 1;
+constexpr int      MAX_SOLVER_PLY      = 119;  // up to 60-move consecutive-check mate
+constexpr int      MAX_VERIFY_PLY      = 130;
+constexpr uint64_t ROOT_STAGE1_NODES   = 12000000ULL;
+constexpr uint64_t RELAY_STAGE1_NODES  = 4000000ULL;
+constexpr int      ROOT_MAX_EVASIONS   = 6;
+constexpr int      RELAY_MAX_EVASIONS  = 5;
+constexpr size_t   TT_BUCKETS          = 1ULL << 21;  // 2M * 4 = 8.38M entries * 8B = 64 MB
+constexpr size_t   TT_MASK             = TT_BUCKETS - 1;
 
 struct TTEntry {
-    uint64_t key            = 0;
-    int16_t  maxFailedDepth = -1;
+    uint32_t keyHi          = 0;   // upper 32 bits of Key (+ 21 bucket bits = 53-bit key)
     uint16_t bestMove       = 0;
-    uint8_t  proven         = 0;
-    uint8_t  pad[3]         = {0, 0, 0};
+    int8_t   maxFailedDepth = -1;
+    uint8_t  status         = 0;   // 0 = empty, 1 = proven, 2 = failed/unproven
 };
+static_assert(sizeof(TTEntry) == 8);
 
 struct TTBucket {
     TTEntry e[4];
 };
+
+// Dedicated fast generator for legal checking moves only.
+// Masks non-discovered-check pieces by pos.check_squares(pt) before iterating,
+// avoiding MoveList<ALL> and skipping ~90% of pos.legal() calls.
+int generate_legal_checks(const Position& pos, Move* out) {
+    const Color    us          = pos.side_to_move();
+    const Color    them        = ~us;
+    const Bitboard occ         = pos.pieces();
+    const Bitboard ourPieces   = pos.pieces(us);
+    const Bitboard theirPieces = pos.pieces(them);
+    const Bitboard blockers    = pos.blockers_for_king(them);
+    const Bitboard rookCheckSq = pos.check_squares(ROOK);
+
+    Move* cur = out;
+
+    auto emit = [&](Bitboard pcs, PieceType pt) {
+        const Bitboard directMask = pos.check_squares(pt);
+        while (pcs)
+        {
+            const Square from = pop_lsb(pcs);
+            const bool   canDiscover =
+              bool(blockers & from) || (pt == CANNON && bool(rookCheckSq & from));
+
+            Bitboard b = 0;
+            switch (pt)
+            {
+            case ROOK :
+                b = Attacks::attacks_bb(ROOK, from, occ) & ~ourPieces;
+                break;
+            case CANNON :
+                b = (Attacks::attacks_bb(ROOK, from, occ) & ~occ)
+                  | (Attacks::attacks_bb(CANNON, from, occ) & theirPieces);
+                break;
+            case KNIGHT :
+                b = Attacks::attacks_bb(KNIGHT, from, occ) & ~ourPieces;
+                break;
+            case PAWN :
+                b = Attacks::attacks_bb(PAWN, from, us) & ~ourPieces;
+                break;
+            case ADVISOR :
+                b = Attacks::attacks_bb(ADVISOR, from) & ~ourPieces;
+                break;
+            case BISHOP :
+                b = Attacks::attacks_bb(BISHOP, from, occ) & ~ourPieces;
+                break;
+            case KING :
+                b = Attacks::attacks_bb(KING, from) & ~ourPieces;
+                break;
+            default :
+                break;
+            }
+
+            if (!canDiscover)
+                b &= directMask;
+
+            while (b)
+            {
+                const Square to = pop_lsb(b);
+                const Move   m(from, to);
+                if (pos.gives_check(m) && pos.legal(m))
+                    *cur++ = m;
+            }
+        }
+    };
+
+    emit(pos.pieces(us, PAWN), PAWN);
+    emit(pos.pieces(us, KNIGHT), KNIGHT);
+    emit(pos.pieces(us, CANNON), CANNON);
+    emit(pos.pieces(us, ROOK), ROOK);
+    emit(pos.pieces(us, ADVISOR), ADVISOR);
+    emit(pos.pieces(us, BISHOP), BISHOP);
+    emit(pos.pieces(us, KING), KING);
+
+    return int(cur - out);
+}
 
 struct SolverContext {
     std::vector<TTBucket>        tt;
@@ -55,15 +137,21 @@ struct SolverContext {
     const std::atomic<bool>*     localStop    = nullptr;
     const std::atomic<bool>*     externalStop = nullptr;
     uint64_t                     nodes        = 0;
+    uint64_t                     nodeBudget   = ROOT_STAGE1_NODES;
+    int                          maxEvasions  = ROOT_MAX_EVASIONS;
     bool                         aborted      = false;
 
     explicit SolverContext(std::vector<Move>        allowed,
                            const std::atomic<bool>* lStop,
-                           const std::atomic<bool>* eStop) :
+                           const std::atomic<bool>* eStop,
+                           uint64_t                 budget,
+                           int                      maxEv) :
         tt(TT_BUCKETS),
         allowedRootMoves(std::move(allowed)),
         localStop(lStop),
-        externalStop(eStop) {}
+        externalStop(eStop),
+        nodeBudget(budget),
+        maxEvasions(maxEv) {}
 
     bool should_stop() const {
         return localStop->load(std::memory_order_relaxed)
@@ -77,10 +165,13 @@ struct SolverContext {
         return false;
     }
 
+    static inline uint32_t key_hi(Key k) { return uint32_t(k >> 32); }
+
     TTEntry* tt_probe(Key k) {
-        TTBucket& b = tt[size_t(k) & TT_MASK];
+        TTBucket&      b  = tt[size_t(k) & TT_MASK];
+        const uint32_t hi = key_hi(k);
         for (int i = 0; i < 4; ++i)
-            if (b.e[i].key == k)
+            if (b.e[i].status != 0 && b.e[i].keyHi == hi)
                 return &b.e[i];
         return nullptr;
     }
@@ -89,41 +180,43 @@ struct SolverContext {
         if (proven && bm != Move::none())
             provenMoves[k] = bm;
 
-        TTBucket& b   = tt[size_t(k) & TT_MASK];
-        TTEntry*  rep = &b.e[0];
+        TTBucket&      b   = tt[size_t(k) & TT_MASK];
+        const uint32_t hi  = key_hi(k);
+        const int8_t   d8  = int8_t(std::min(depth, 125));
+        TTEntry*       rep = &b.e[0];
         for (int i = 0; i < 4; ++i)
         {
-            if (b.e[i].key == k)
+            if (b.e[i].status != 0 && b.e[i].keyHi == hi)
             {
                 if (proven)
-                    b.e[i].proven = 1;
-                else if (!b.e[i].proven && depth > b.e[i].maxFailedDepth)
-                    b.e[i].maxFailedDepth = int16_t(depth);
+                    b.e[i].status = 1;
+                else if (b.e[i].status != 1 && d8 > b.e[i].maxFailedDepth)
+                    b.e[i].maxFailedDepth = d8;
                 if (bm != Move::none())
                     b.e[i].bestMove = bm.raw();
                 return;
             }
-            if (b.e[i].key == 0)
+            if (b.e[i].status == 0)
             {
                 rep = &b.e[i];
                 break;
             }
-            if (rep->proven && !b.e[i].proven)
+            if (rep->status == 1 && b.e[i].status != 1)
                 rep = &b.e[i];
-            else if (!rep->proven && !b.e[i].proven
+            else if (rep->status != 1 && b.e[i].status != 1
                      && b.e[i].maxFailedDepth < rep->maxFailedDepth)
                 rep = &b.e[i];
         }
-        rep->key            = k;
-        rep->proven         = proven ? 1 : 0;
-        rep->maxFailedDepth = proven ? -1 : int16_t(depth);
+        rep->keyHi          = hi;
+        rep->status         = proven ? 1 : 2;
+        rep->maxFailedDepth = proven ? -1 : d8;
         rep->bestMove       = bm != Move::none() ? bm.raw() : 0;
     }
 
     bool can_mate(Position& pos, bool isAttacker, int ply, int remPly) {
         if ((++nodes & 2047ULL) == 0)
         {
-            if (nodes >= MAX_SOLVER_NODES || should_stop())
+            if (nodes >= nodeBudget || should_stop())
             {
                 aborted = true;
                 return false;
@@ -138,7 +231,7 @@ struct SolverContext {
         Move ttMove = Move::none();
         if (TTEntry* te = tt_probe(k))
         {
-            if (te->proven)
+            if (te->status == 1)
                 return true;
             if (te->maxFailedDepth >= remPly)
                 return false;
@@ -149,10 +242,16 @@ struct SolverContext {
         if (!isAttacker)
         {
             MoveList<ALL> ml(pos);
-            if (ml.size() == 0)
+            const int          ev = int(ml.size());
+            if (ev == 0)
             {
                 tt_store(k, true, 0, Move::none());
                 return true;
+            }
+            if (ev > maxEvasions)
+            {
+                tt_store(k, false, MAX_SOLVER_PLY, Move::none());
+                return false;
             }
             if (remPly <= 0 || pos.rule60_count() >= 120)
                 return false;
@@ -210,10 +309,7 @@ struct SolverContext {
             }
             else
             {
-                MoveList<ALL> ml(pos);
-                for (const auto& m : ml)
-                    if (pos.gives_check(m))
-                        moves[mcnt++] = m;
+                mcnt = generate_legal_checks(pos, moves);
             }
 
             if (mcnt == 0)
@@ -268,12 +364,12 @@ struct SolverContext {
         }
     }
 
-    // Independent proof-tree verifier: confirms every legal defender evasion is
-    // mated with zero repetitions and rule60 < 120 along all non-terminal plies.
+    // Independent full proof-tree verifier (no evasion cap: verifies ALL legal
+    // defender evasions, zero repetitions on every branch, and rule60 <= 120).
     std::unordered_map<Key, std::vector<Move>> verifyMemo;
 
     bool verify_proof(Position& pos, bool isAttacker, int ply, std::vector<Move>& longestPV) {
-        if (ply > MAX_VERIFY_PLY || should_stop())
+        if (ply > MAX_VERIFY_PLY)
             return false;
 
         Key k         = sts[ply].key;
@@ -532,10 +628,9 @@ CheckMateSolver::~CheckMateSolver() { stop_and_join(); }
 
 bool CheckMateSolver::matches_position(const Position&          rootPos,
                                        const std::vector<Move>& allowedRootMoves) {
-    if (allowedRootMoves.empty() || rootPos.rule60_count() >= 110)
+    if (allowedRootMoves.empty() || rootPos.rule60_count() >= 120)
         return false;
 
-    // Copy root position to avoid mutating caller's Position
     Position  pos;
     StateInfo st0, st1;
     pos.set(rootPos.fen(), &st0);
@@ -565,17 +660,19 @@ bool CheckMateSolver::matches_position(const Position&          rootPos,
 
 void CheckMateSolver::start(const std::string&       fen,
                             const std::vector<Move>& allowedRootMoves,
-                            const std::atomic<bool>& searchStop) {
+                            const std::atomic<bool>& searchStop,
+                            bool                     isRelay) {
     bool expected = false;
     if (!launched.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
         return;
 
+    finished.store(false, std::memory_order_relaxed);
     localStop.store(false, std::memory_order_relaxed);
     resultReady.store(false, std::memory_order_relaxed);
     resultConsumed.store(false, std::memory_order_relaxed);
     externalStop = &searchStop;
 
-    workerThread = std::thread(&CheckMateSolver::run, this, fen, allowedRootMoves);
+    workerThread = std::thread(&CheckMateSolver::run, this, fen, allowedRootMoves, isRelay);
 }
 
 void CheckMateSolver::stop_and_join() {
@@ -583,14 +680,19 @@ void CheckMateSolver::stop_and_join() {
     if (workerThread.joinable())
         workerThread.join();
     launched.store(false, std::memory_order_relaxed);
+    finished.store(false, std::memory_order_relaxed);
     resultReady.store(false, std::memory_order_relaxed);
     resultConsumed.store(false, std::memory_order_relaxed);
     externalStop = nullptr;
     std::lock_guard<std::mutex> lk(resultMutex);
     verifiedPv.clear();
+    verifiedFen.clear();
+    verifiedIsRelay = false;
 }
 
-bool CheckMateSolver::poll_result(std::vector<Move>& outPv) {
+bool CheckMateSolver::poll_result(std::vector<Move>& outPv,
+                                  std::string&       outFen,
+                                  bool&              outIsRelay) {
     if (!resultReady.load(std::memory_order_acquire))
         return false;
     bool expected = false;
@@ -600,7 +702,9 @@ bool CheckMateSolver::poll_result(std::vector<Move>& outPv) {
     std::lock_guard<std::mutex> lk(resultMutex);
     if (verifiedPv.empty())
         return false;
-    outPv = verifiedPv;
+    outPv      = verifiedPv;
+    outFen     = verifiedFen;
+    outIsRelay = verifiedIsRelay;
     return true;
 }
 
@@ -635,8 +739,6 @@ bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
         }
         else if (pos->checkers())
         {
-            // Defender-to-move position in check: every legal evasion must land
-            // in the cached attacker proof tree.
             MoveList<ALL> ml(*pos);
             if (ml.size() == 0)
                 return false;
@@ -689,13 +791,16 @@ bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
     return true;
 }
 
-void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves) {
+void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves, bool isRelay) {
 #ifdef _WIN32
     // Keep desktop/mouse/keyboard responsiveness strictly prioritized.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #endif
 
-    auto     ctx = std::make_unique<SolverContext>(std::move(allowedRootMoves), &localStop, externalStop);
+    const uint64_t budget = isRelay ? RELAY_STAGE1_NODES : ROOT_STAGE1_NODES;
+    const int      maxEv  = isRelay ? RELAY_MAX_EVASIONS : ROOT_MAX_EVASIONS;
+    auto           ctx    = std::make_unique<SolverContext>(
+      std::move(allowedRootMoves), &localStop, externalStop, budget, maxEv);
     Position pos;
     pos.set(fen, &ctx->sts[0]);
 
@@ -712,17 +817,30 @@ void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves) {
             if (ctx->verify_proof(pos, true, 0, pv) && verify_linear_pv(fen, pv, true))
             {
                 std::lock_guard<std::mutex> lk(resultMutex);
-                verifiedPv = std::move(pv);
-                if (!ctx->verifiedProofMoves.empty() && ctx->verifiedProofMoves.size() <= 65536)
+                verifiedPv      = std::move(pv);
+                verifiedFen     = fen;
+                verifiedIsRelay = isRelay;
+                if (!ctx->verifiedProofMoves.empty())
                 {
-                    cachedProof = std::move(ctx->verifiedProofMoves);
-                    hasCache.store(true, std::memory_order_release);
+                    if (cachedProof.size() + ctx->verifiedProofMoves.size() <= 65536)
+                    {
+                        for (const auto& kv : ctx->verifiedProofMoves)
+                            cachedProof[kv.first] = kv.second;
+                    }
+                    else if (ctx->verifiedProofMoves.size() <= 65536)
+                    {
+                        cachedProof = std::move(ctx->verifiedProofMoves);
+                    }
+                    if (!cachedProof.empty())
+                        hasCache.store(true, std::memory_order_release);
                 }
                 resultReady.store(true, std::memory_order_release);
                 break;
             }
         }
     }
+
+    finished.store(true, std::memory_order_release);
 }
 
 }  // namespace Stockfish

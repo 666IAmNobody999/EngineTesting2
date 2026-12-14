@@ -494,6 +494,10 @@ class SearchManager {
     void poll_cloud_egtb(Search::Worker& worker);
     void maybe_start_check_mate_solver(Search::Worker& worker, Depth depth);
     bool try_cached_check_mate(Search::Worker& worker);
+    void store_check_mate_pv_to_tt(Search::Worker&          worker,
+                                   const std::string&       fen,
+                                   const std::vector<Move>& pv,
+                                   bool                     isAttacker = true);
     bool apply_check_mate_pv(Search::Worker& worker,
                              const std::vector<Move>& pv,
                              bool isAttacker = true);
@@ -526,8 +530,11 @@ class SearchManager {
 
     // Analysis-only consecutive-check mate solver (main thread only).
     CheckMateSolver   checkMateSolver;
-    bool              checkMateEvaluated = false;
-    bool              checkMateFound     = false;
+    bool              checkMateEvaluated  = false;
+    bool              checkMateRootDone   = false;
+    bool              checkMateFound      = false;
+    int               checkMateRelayCount = 0;
+    std::vector<Key>  checkMateRelayTriedKeys;
     std::atomic<bool> checkMateReady{false};
 
     const UpdateContext& updates;

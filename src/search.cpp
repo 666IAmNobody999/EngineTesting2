@@ -200,8 +200,11 @@ void Search::Worker::start_searching() {
     main_manager()->egtbMove           = Move::none();
     main_manager()->egtbLogged         = false;
     main_manager()->checkMateSolver.stop_and_join();
-    main_manager()->checkMateEvaluated = false;
-    main_manager()->checkMateFound     = false;
+    main_manager()->checkMateEvaluated  = false;
+    main_manager()->checkMateRootDone   = false;
+    main_manager()->checkMateFound      = false;
+    main_manager()->checkMateRelayCount = 0;
+    main_manager()->checkMateRelayTriedKeys.clear();
     main_manager()->checkMateReady.store(false, std::memory_order_relaxed);
     tt.new_search();
     main_manager()->updates.onStart();
@@ -389,7 +392,11 @@ bool Search::Worker::iterative_deepening() {
                     && !limits.nodes && !limits.mate);
     // Forced Draw looks for draws on purpose, so it keeps repetitions.
     // The other modes avoid a repetition only while clearly better (see below).
-    avoidRepetitionOpt = bool(options["Avoid_Repetition"]) && attackMode != AttackMode::FORCED_DRAW;
+    // Avoid_Repetition: forcibly disabled in BestMove (engine leagues, engine
+    // matches, and pure Elo testing) and Forced Draw.
+    avoidRepetitionOpt = bool(options["Avoid_Repetition"])
+                      && attackMode != AttackMode::BEST_MOVE
+                      && attackMode != AttackMode::FORCED_DRAW;
     avoidRepetition    = false;
 
     // Forced Draw picks, among several root moves, the one closest to a draw.
@@ -881,12 +888,12 @@ bool Search::Worker::iterative_deepening() {
         if (!threads.stop && limits.infinite && !mainThread->ponder && !skill.enabled()
             && !mainThread->checkMateFound)
         {
-            mainThread->maybe_start_check_mate_solver(*this, rootDepth);
             if (mainThread->poll_check_mate_solver(*this))
             {
                 uciPvSent = true;
                 break;
             }
+            mainThread->maybe_start_check_mate_solver(*this, rootDepth);
         }
 
         // Avoid_Sixty_Move_Draw: skip this tier when even its best move is a forced
@@ -2106,6 +2113,19 @@ Value Search::Worker::search(
     ss->ttPv     = excludedMove ? ss->ttPv : PvNode || (ttHit && ttData.is_pv);
     ttCapture    = ttData.move && pos.capture(ttData.move);
 
+    // Return exact verified CheckMateSolver proof entries on non-root nodes
+    // (written exclusively with depth == MAX_PLY - 1 and BOUND_EXACT).
+    if (!rootNode && !excludedMove && ttHit && ttData.depth == MAX_PLY - 1
+        && ttData.bound == BOUND_EXACT && is_decisive(ttData.value))
+    {
+        if (PvNode && ttData.move && pos.legal(ttData.move))
+        {
+            ss->pv->clear();
+            ss->pv->push_back(ttData.move);
+        }
+        return ttData.value;
+    }
+
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
 
@@ -3071,6 +3091,18 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     ttData.value = ttHit ? value_from_tt(ttData.value, ss->ply, pos.rule60_count()) : VALUE_NONE;
     pvHit        = ttHit && ttData.is_pv;
 
+    // Return exact verified CheckMateSolver proof entries in qsearch too.
+    if (ttHit && ttData.depth == MAX_PLY - 1 && ttData.bound == BOUND_EXACT
+        && is_decisive(ttData.value))
+    {
+        if (PvNode && ttData.move && pos.legal(ttData.move))
+        {
+            ss->pv->clear();
+            ss->pv->push_back(ttData.move);
+        }
+        return ttData.value;
+    }
+
     // At non-PV nodes we check for an early TT cutoff
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
         && (ttData.bound & (ttData.value >= beta ? BOUND_LOWER : BOUND_UPPER)))
@@ -3487,29 +3519,134 @@ void SearchManager::poll_cloud_egtb(Search::Worker& worker) {
 }
 
 void SearchManager::maybe_start_check_mate_solver(Search::Worker& worker, Depth depth) {
-    if (checkMateEvaluated || depth < 12 || worker.rootMoves.empty())
+    if (depth < 12 || worker.rootMoves.empty())
         return;
 
-    checkMateEvaluated = true;
+    // Phase 1: Root consecutive-check mate solver
+    if (!checkMateEvaluated)
+    {
+        checkMateEvaluated = true;
 
-    const Value bestS = worker.rootMoves[0].score;
-    if (is_win(bestS) || bestS > 150)
+        const Value bestS = worker.rootMoves[0].score;
+        if (is_win(bestS) || bestS > 150)
+            return;
+
+        const Value staticEval = worker.evaluate(worker.rootPos);
+        if (std::min(staticEval, bestS) > -250)
+            return;
+
+        std::vector<Move> allowed;
+        allowed.reserve(worker.rootMoves.size());
+        for (const auto& rm : worker.rootMoves)
+            if (!rm.pv.empty())
+                allowed.push_back(rm.pv[0]);
+
+        if (!CheckMateSolver::matches_position(worker.rootPos, allowed))
+            return;
+
+        checkMateSolver.start(worker.rootPos.fen(), allowed, worker.threads.stop, false);
+        return;
+    }
+
+    // Reap a completed background solver thread that found no mate
+    if (checkMateSolver.started())
+    {
+        if (!checkMateSolver.is_finished() || checkMateSolver.has_result())
+            return;
+        checkMateSolver.stop_and_join();
+        checkMateRootDone = true;
+    }
+
+    // Phase 2: PV Relay — launch compact solver shots on attacker-to-move
+    // sub-positions along the main search PV, writing verified mates to Hash.
+    if (!checkMateRootDone || checkMateRelayCount >= 8 || is_win(worker.rootMoves[0].score))
         return;
 
-    const Value staticEval = worker.evaluate(worker.rootPos);
-    if (std::min(staticEval, bestS) > -250)
+    const auto& pv =
+      worker.rootMoves[0].pv.size() >= 4 ? worker.rootMoves[0].pv : worker.rootMoves[0].previousPV;
+    if (pv.size() < 4)
         return;
 
-    std::vector<Move> allowed;
-    allowed.reserve(worker.rootMoves.size());
-    for (const auto& rm : worker.rootMoves)
-        if (!rm.pv.empty())
-            allowed.push_back(rm.pv[0]);
+    const size_t           maxPly = std::min<size_t>(pv.size(), 18);
+    Position               tp;
+    std::vector<StateInfo> tsts(maxPly + 2);
+    tp.set(worker.rootPos.fen(), &tsts[0]);
 
-    if (!CheckMateSolver::matches_position(worker.rootPos, allowed))
+    struct RelayCand {
+        Key               key;
+        std::string       fen;
+        std::vector<Move> allowed;
+        bool              afterCapture;
+    };
+    std::vector<RelayCand> cands;
+
+    for (size_t i = 0; i < maxPly; ++i)
+    {
+        const Move m = pv[i];
+        if (!m.is_ok() || !MoveList<ALL>(tp).contains(m))
+            break;
+        const bool wasCapture = tp.capture(m);
+        tp.do_move(m, tsts[i + 1]);
+
+        const size_t ply = i + 1;
+        if (ply >= 4 && (ply & 1U) == 0 && tp.rule60_count() < 120)
+        {
+            const Key k = tp.key();
+            if (std::find(checkMateRelayTriedKeys.begin(), checkMateRelayTriedKeys.end(), k)
+                != checkMateRelayTriedKeys.end())
+                continue;
+
+            std::vector<Move> subAllowed;
+            for (const auto& lm : MoveList<ALL>(tp))
+                subAllowed.push_back(lm);
+
+            if (CheckMateSolver::matches_position(tp, subAllowed))
+                cands.push_back({k, tp.fen(), std::move(subAllowed), wasCapture});
+        }
+    }
+
+    if (cands.empty())
         return;
 
-    checkMateSolver.start(worker.rootPos.fen(), allowed, worker.threads.stop);
+    // Prefer the earliest post-capture attacker-to-move PV node (where an
+    // irreversible capture simplified the tree while staying on the forced line).
+    size_t pick = 0;
+    for (size_t idx = 0; idx < cands.size(); ++idx)
+    {
+        if (cands[idx].afterCapture)
+        {
+            pick = idx;
+            break;
+        }
+    }
+    auto& chosen = cands[pick];
+    checkMateRelayTriedKeys.push_back(chosen.key);
+    ++checkMateRelayCount;
+    checkMateSolver.start(chosen.fen, chosen.allowed, worker.threads.stop, true);
+}
+
+void SearchManager::store_check_mate_pv_to_tt(Search::Worker&          worker,
+                                              const std::string&       fen,
+                                              const std::vector<Move>& pv,
+                                              bool                     isAttacker) {
+    if (pv.empty())
+        return;
+
+    Position               tp;
+    std::vector<StateInfo> tsts(pv.size() + 2);
+    tp.set(fen, &tsts[0]);
+    for (size_t i = 0; i < pv.size(); ++i)
+    {
+        const int   remPlies     = int(pv.size() - i);
+        const bool  attackerTurn = isAttacker ? (i % 2 == 0) : (i % 2 == 1);
+        const Value val          = attackerTurn ? mate_in(remPlies) : mated_in(remPlies);
+        auto [ttHit, ttData, ttWriter] = worker.tt.probe(tp.key());
+        (void) ttHit;
+        (void) ttData;
+        ttWriter.write(tp.key(), val, true, BOUND_EXACT, Depth(MAX_PLY - 1), pv[i], VALUE_NONE,
+                       worker.tt.generation());
+        tp.do_move(pv[i], tsts[i + 1]);
+    }
 }
 
 bool SearchManager::apply_check_mate_pv(Search::Worker&          worker,
@@ -3524,24 +3661,7 @@ bool SearchManager::apply_check_mate_pv(Search::Worker&          worker,
 
     // Store the entire verified PV into the main TranspositionTable (Hash) so
     // subsequent positions along the line immediately hit exact mate entries.
-    {
-        Position               tp;
-        std::vector<StateInfo> tsts(pv.size() + 2);
-        tp.set(worker.rootPos.fen(), &tsts[0]);
-        for (size_t i = 0; i < pv.size(); ++i)
-        {
-            const int   remPlies     = int(pv.size() - i);
-            const bool  attackerTurn = isAttacker ? (i % 2 == 0) : (i % 2 == 1);
-            const Value val          = attackerTurn ? mate_in(remPlies) : mated_in(remPlies);
-            const Depth d            = Depth(std::min(int(MAX_PLY - 1), remPlies));
-            auto [ttHit, ttData, ttWriter] = worker.tt.probe(tp.key());
-            (void) ttHit;
-            (void) ttData;
-            ttWriter.write(tp.key(), val, true, BOUND_EXACT, d, pv[i], VALUE_NONE,
-                           worker.tt.generation());
-            tp.do_move(pv[i], tsts[i + 1]);
-        }
-    }
+    store_check_mate_pv_to_tt(worker, worker.rootPos.fen(), pv, isAttacker);
 
     const int   matePlies = int(pv.size());
     const Value mateVal   = isAttacker ? mate_in(matePlies) : mated_in(matePlies);
@@ -3588,8 +3708,23 @@ bool SearchManager::try_cached_check_mate(Search::Worker& worker) {
 
 bool SearchManager::poll_check_mate_solver(Search::Worker& worker) {
     std::vector<Move> pv;
-    if (!checkMateSolver.poll_result(pv) || pv.empty())
+    std::string       fen;
+    bool              isRelay = false;
+    if (!checkMateSolver.poll_result(pv, fen, isRelay) || pv.empty())
         return false;
+
+    checkMateReady.store(false, std::memory_order_release);
+
+    if (isRelay)
+    {
+        store_check_mate_pv_to_tt(worker, fen, pv, true);
+        checkMateSolver.stop_and_join();
+        checkMateRootDone = true;
+        const int matePlies = int(pv.size());
+        sync_cout << "info string CheckMateSolver: relay proved mate in " << ((matePlies + 1) / 2)
+                  << " (" << matePlies << " plies) from PV" << sync_endl;
+        return false;
+    }
 
     return apply_check_mate_pv(worker, pv);
 }
@@ -3605,8 +3740,13 @@ void SearchManager::check_time(Search::Worker& worker) {
     if (worker.limits.egtbGen)
         poll_cloud_egtb(worker);
 
-    if (worker.limits.infinite && !ponder && !checkMateFound && checkMateSolver.has_result())
-        checkMateReady.store(true, std::memory_order_release);
+    if (worker.limits.infinite && !ponder && !checkMateFound)
+    {
+        if (checkMateSolver.has_result())
+            checkMateReady.store(true, std::memory_order_release);
+        else if (checkMateSolver.started() && checkMateSolver.is_finished())
+            maybe_start_check_mate_solver(worker, worker.rootDepth);
+    }
 
     static TimePoint lastInfoTime = now();
 

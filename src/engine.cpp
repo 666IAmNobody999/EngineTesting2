@@ -716,10 +716,12 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                  return std::nullopt;
              }));
 
-    // Avoid_Repetition: in every mode except Forced Draw, a root move that
-    // repeats a position with no check / evasion in the cycle (idle repetition)
-    // is avoided unless every other move is mated. Forbidden perpetual checks
-    // or chases of the opponent are judged by the rules first and unaffected.
+    // Avoid_Repetition: in human/handicap modes (HumanLike, HumanLikeBareKing,
+    // BareKing, IronPawn), a root move that repeats a position with no check /
+    // evasion in the cycle (idle repetition) is avoided unless every other move
+    // is mated. Forcibly disabled in BestMove (engine leagues, engine matches,
+    // and pure Elo testing) and Forced Draw. Forbidden perpetual checks or
+    // chases of the opponent are judged by the rules first and unaffected.
     options.add(  //
       "Avoid_Repetition", Option(true));
 
