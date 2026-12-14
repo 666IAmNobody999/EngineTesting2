@@ -46,7 +46,7 @@ std::vector<int> select_physical_cores(std::vector<PhysicalCore> cores, std::siz
 
 #if !defined(_WIN32)
 
-    #if defined(__linux__)
+    #if defined(__linux__) && !defined(__ANDROID__)
         #include <atomic>
         #include <cctype>
         #include <fstream>
@@ -56,7 +56,7 @@ std::vector<int> select_physical_cores(std::vector<PhysicalCore> cores, std::siz
 
 namespace Stockfish::WinPerf {
 
-    #if defined(__linux__)
+    #if defined(__linux__) && !defined(__ANDROID__)
 namespace {
 
 std::atomic<bool> linuxEngineMatchLatched{false};
