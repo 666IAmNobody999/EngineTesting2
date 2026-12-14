@@ -391,12 +391,11 @@ bool Search::Worker::iterative_deepening() {
                 || (!limits.use_time_management() && !limits.movetime && !limits.depth
                     && !limits.nodes && !limits.mate);
     // Forced Draw looks for draws on purpose, so it keeps repetitions.
-    // The other modes avoid a repetition only while clearly better (see below).
-    // Avoid_Repetition: forcibly disabled in BestMove (engine leagues, engine
-    // matches, and pure Elo testing) and Forced Draw.
+    // Normal play (including BestMove) avoids an idle repetition while clearly
+    // better, unless an engine match / league / Elo test is detected.
     avoidRepetitionOpt = bool(options["Avoid_Repetition"])
-                      && attackMode != AttackMode::BEST_MOVE
-                      && attackMode != AttackMode::FORCED_DRAW;
+                      && attackMode != AttackMode::FORCED_DRAW
+                      && !(limits.engineMatch && attackMode == AttackMode::BEST_MOVE);
     avoidRepetition    = false;
 
     // Forced Draw picks, among several root moves, the one closest to a draw.

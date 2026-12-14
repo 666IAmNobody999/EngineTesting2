@@ -395,6 +395,7 @@ struct LimitsType {
         algoReason                 = nullptr;
         egtbGen                    = 0;
         egtbUseDTC                 = false;
+        engineMatch                = false;
     }
 
     bool use_time_management() const { return time[WHITE] || time[BLACK]; }
@@ -412,7 +413,8 @@ struct LimitsType {
     // Avoid_Sixty_Move_Draw: searchmoves holds its first tier (captures or offers);
     // sixtyOffers the offers to fall back to after the captures, then all moves.
     std::vector<std::string> sixtyOffers;
-    bool                     sixtyGuard = false;
+    bool                     sixtyGuard  = false;
+    bool                     engineMatch = false;  // true in detected engine match / league / Elo test
     // Cloud EGTB asynchronous query generation (0 = disabled for this search).
     u64                      egtbGen    = 0;
     bool                     egtbUseDTC = false;

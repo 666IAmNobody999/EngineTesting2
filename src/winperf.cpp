@@ -46,11 +46,53 @@ std::vector<int> select_physical_cores(std::vector<PhysicalCore> cores, std::siz
 
 #if !defined(_WIN32)
 
+    #if defined(__linux__)
+        #include <atomic>
+        #include <cctype>
+        #include <fstream>
+        #include <string>
+        #include <unistd.h>
+    #endif
+
 namespace Stockfish::WinPerf {
 
+    #if defined(__linux__)
+namespace {
+
+std::atomic<bool> linuxEngineMatchLatched{false};
+std::atomic<bool> linuxEngineMatchChecked{false};
+
+bool detect_linux_engine_match() {
+    static constexpr const char* LeagueParents[] = {"cutechess", "fastchess", "arena",    "banksia",
+                                                    "openbench", "sprt",      "c-chess-cli", "xboard",
+                                                    "winboard",  "fishtest"};
+    std::ifstream                f("/proc/" + std::to_string(getppid()) + "/comm");
+    std::string                  comm;
+    if (!std::getline(f, comm))
+        return false;
+    for (char& c : comm)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (const char* n : LeagueParents)
+        if (comm.find(n) != std::string::npos)
+            return true;
+    return false;
+}
+
+}  // namespace
+
+bool is_engine_match() { return linuxEngineMatchLatched.load(std::memory_order_relaxed); }
+bool refresh_engine_match_mode() {
+    if (!linuxEngineMatchChecked.exchange(true, std::memory_order_relaxed))
+        if (detect_linux_engine_match())
+            linuxEngineMatchLatched.store(true, std::memory_order_relaxed);
+    return is_engine_match();
+}
+bool prepare_for_search() { return refresh_engine_match_mode(); }
+    #else
 bool is_engine_match() { return false; }
 bool refresh_engine_match_mode() { return false; }
 bool prepare_for_search() { return false; }
+    #endif
 bool real_play_active() { return false; }
 
 void apply_process_tuning() {}

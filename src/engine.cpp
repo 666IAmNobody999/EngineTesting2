@@ -716,12 +716,13 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                  return std::nullopt;
              }));
 
-    // Avoid_Repetition: in human/handicap modes (HumanLike, HumanLikeBareKing,
-    // BareKing, IronPawn), a root move that repeats a position with no check /
-    // evasion in the cycle (idle repetition) is avoided unless every other move
-    // is mated. Forcibly disabled in BestMove (engine leagues, engine matches,
-    // and pure Elo testing) and Forced Draw. Forbidden perpetual checks or
-    // chases of the opponent are judged by the rules first and unaffected.
+    // Avoid_Repetition: in normal play (including BestMove), a root move that
+    // repeats a position with no check / evasion in the cycle (idle repetition)
+    // is avoided while clearly better unless every other move is mated.
+    // Automatically disabled in BestMove when an engine match / league / Elo
+    // test is detected (WinPerf::is_engine_match()), and always disabled in
+    // Forced Draw. Forbidden perpetual checks or chases of the opponent are
+    // judged by the rules first and unaffected.
     options.add(  //
       "Avoid_Repetition", Option(true));
 
@@ -1130,6 +1131,7 @@ void Engine::choose_search_algorithm(Search::LimitsType& limits) {
         limits.algo       = SearchAlgorithm::IMPROVED_MULTIPV3;
         limits.ponderAlgo = SearchAlgorithm::IMPROVED_MULTIPV3;
         limits.algoReason = nullptr;
+        limits.engineMatch = false;
         sixtyFastGame     = false;
         RuleConfig::skySearchChase = false;  // as for go depth / nodes
         return;
@@ -1170,7 +1172,8 @@ void Engine::choose_search_algorithm(Search::LimitsType& limits) {
     // 1 minute game without increment.
     RuleConfig::skySearchChase = analysis || (ponder && !fastMove && !oneMinute);
 
-    if (WinPerf::is_engine_match())
+    limits.engineMatch = WinPerf::is_engine_match();
+    if (limits.engineMatch)
     {
         limits.algo = limits.ponderAlgo = SearchAlgorithm::ORIGINAL;
         limits.algoReason               = "Engine Match";
