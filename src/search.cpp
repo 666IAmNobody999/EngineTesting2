@@ -197,8 +197,12 @@ void Search::Worker::start_searching() {
 
     main_manager()->tm.init(limits, rootPos.side_to_move(), rootPos.game_ply(), options,
                             main_manager()->originalTimeAdjust);
-    main_manager()->egtbMove   = Move::none();
-    main_manager()->egtbLogged = false;
+    main_manager()->egtbMove           = Move::none();
+    main_manager()->egtbLogged         = false;
+    main_manager()->checkMateSolver.stop_and_join();
+    main_manager()->checkMateEvaluated = false;
+    main_manager()->checkMateFound     = false;
+    main_manager()->checkMateReady.store(false, std::memory_order_relaxed);
     tt.new_search();
     main_manager()->updates.onStart();
 
@@ -239,6 +243,10 @@ void Search::Worker::start_searching() {
             main_manager()->poll_cloud_egtb(*this);
             std::this_thread::yield();
         }
+        else if (main_manager()->checkMateFound)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
 
     // Stop the threads if not already stopped (also raise the stop if "ponderhit"
@@ -247,6 +255,7 @@ void Search::Worker::start_searching() {
 
     // Wait until all threads have finished
     threads.wait_for_search_finished();
+    main_manager()->checkMateSolver.stop_and_join();
 
     // One final non-blocking poll in case the EGTB reply arrived just as search ended.
     main_manager()->poll_cloud_egtb(*this);
@@ -285,7 +294,7 @@ void Search::Worker::start_searching() {
     // voting would undo that.
     // After an Avoid_Sixty_Move_Draw tier change a helper may still hold the old tier.
     if (!limits.depth && !skill.enabled() && attackMode != AttackMode::FORCED_DRAW
-        && !Attack::human_like(attackMode) && !sixtyTier)
+        && !Attack::human_like(attackMode) && !sixtyTier && !main_manager()->checkMateFound)
         bestThread = threads.get_best_thread()->worker.get();
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
@@ -626,6 +635,9 @@ bool Search::Worker::iterative_deepening() {
                 // after a fail-high on a new heavy material-losing move (e.g. rook
                 // taking a defended piece, SEE < -300), flag it to roll back to
                 // the last fully verified best move unless that move was losing.
+                if (mainThread && mainThread->checkMateReady.load(std::memory_order_acquire))
+                    break;
+
                 if (threads.stop)
                 {
                     if (!pvIdx && (hadFailHigh || rootMoves[0].inexactLower)
@@ -793,7 +805,8 @@ bool Search::Worker::iterative_deepening() {
             if (mainThread && !pvIdx)
                 totalEffort = u64(nodes) - altNodes;
 
-            if (threads.stop)
+            if (threads.stop
+                || (mainThread && mainThread->checkMateReady.load(std::memory_order_acquire)))
                 break;
         }
 
@@ -856,6 +869,18 @@ bool Search::Worker::iterative_deepening() {
 
         if (!mainThread)
             continue;
+
+        // Analysis-only consecutive-check mate solver (go infinite, narrow trigger).
+        if (!threads.stop && limits.infinite && !mainThread->ponder && !skill.enabled()
+            && !mainThread->checkMateFound)
+        {
+            mainThread->maybe_start_check_mate_solver(*this, rootDepth);
+            if (mainThread->poll_check_mate_solver(*this))
+            {
+                uciPvSent = true;
+                break;
+            }
+        }
 
         // Avoid_Sixty_Move_Draw: skip this tier when even its best move is a forced
         // loss or more than SixtyMaxDeficitCp behind.
@@ -2033,7 +2058,9 @@ Value Search::Worker::search(
                 beta = std::min(beta, VALUE_DRAW + 1);
         }
 
-        if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY)
+        if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY
+            || (limits.infinite && is_mainthread()
+                && main_manager()->checkMateReady.load(std::memory_order_relaxed)))
             return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
@@ -3451,6 +3478,64 @@ void SearchManager::poll_cloud_egtb(Search::Worker& worker) {
         worker.threads.stop = true;
 }
 
+void SearchManager::maybe_start_check_mate_solver(Search::Worker& worker, Depth depth) {
+    if (checkMateEvaluated || depth < 12 || worker.rootMoves.empty())
+        return;
+
+    checkMateEvaluated = true;
+
+    const Value bestS = worker.rootMoves[0].score;
+    if (is_win(bestS) || bestS > 150)
+        return;
+
+    const Value staticEval = worker.evaluate(worker.rootPos);
+    if (std::min(staticEval, bestS) > -250)
+        return;
+
+    std::vector<Move> allowed;
+    allowed.reserve(worker.rootMoves.size());
+    for (const auto& rm : worker.rootMoves)
+        if (!rm.pv.empty())
+            allowed.push_back(rm.pv[0]);
+
+    if (!CheckMateSolver::matches_position(worker.rootPos, allowed))
+        return;
+
+    checkMateSolver.start(worker.rootPos.fen(), allowed, worker.threads.stop);
+}
+
+bool SearchManager::poll_check_mate_solver(Search::Worker& worker) {
+    std::vector<Move> pv;
+    if (!checkMateSolver.poll_result(pv) || pv.empty())
+        return false;
+
+    auto it = std::find(worker.rootMoves.begin(), worker.rootMoves.end(), pv[0]);
+    if (it == worker.rootMoves.end())
+        return false;
+
+    const int   matePlies = int(pv.size());
+    const Value mateVal   = mate_in(matePlies);
+
+    it->score = it->uciScore = it->previousScore = mateVal;
+    it->selDepth                                 = std::max(it->selDepth, matePlies);
+    it->unset_inexact();
+    it->pv.clear();
+    for (Move m : pv)
+        if (int(it->pv.size()) < MAX_PLY)
+            it->pv.push_back(m);
+    it->previousPV = it->pv;
+
+    if (it != worker.rootMoves.begin())
+        std::rotate(worker.rootMoves.begin(), it, it + 1);
+
+    checkMateFound = true;
+
+    sync_cout << "info string CheckMateSolver: verified mate in " << ((matePlies + 1) / 2)
+              << " (" << matePlies << " plies)" << sync_endl;
+    output_pv(worker, worker.threads, worker.tt, std::max(worker.rootDepth, Depth(matePlies)));
+    return true;
+}
+
 void SearchManager::check_time(Search::Worker& worker) {
 
     if (--callsCnt > 0)
@@ -3461,6 +3546,9 @@ void SearchManager::check_time(Search::Worker& worker) {
 
     if (worker.limits.egtbGen)
         poll_cloud_egtb(worker);
+
+    if (worker.limits.infinite && !ponder && !checkMateFound && checkMateSolver.has_result())
+        checkMateReady.store(true, std::memory_order_release);
 
     static TimePoint lastInfoTime = now();
 

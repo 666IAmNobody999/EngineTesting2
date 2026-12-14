@@ -32,6 +32,7 @@
 #include <cstring>
 
 #include "history.h"
+#include "check_mate_solver.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
@@ -491,6 +492,8 @@ class SearchManager {
 
     void check_time(Search::Worker& worker);
     void poll_cloud_egtb(Search::Worker& worker);
+    void maybe_start_check_mate_solver(Search::Worker& worker, Depth depth);
+    bool poll_check_mate_solver(Search::Worker& worker);
 
     void output_pv(Search::Worker&           worker,
                    const ThreadPool&         threads,
@@ -516,6 +519,12 @@ class SearchManager {
     // Cloud EGTB result received for the active search (main thread only).
     Move egtbMove   = Move::none();
     bool egtbLogged = false;
+
+    // Analysis-only consecutive-check mate solver (main thread only).
+    CheckMateSolver   checkMateSolver;
+    bool              checkMateEvaluated = false;
+    bool              checkMateFound     = false;
+    std::atomic<bool> checkMateReady{false};
 
     const UpdateContext& updates;
 };
