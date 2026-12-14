@@ -2074,9 +2074,9 @@ Value Search::Worker::search(
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
 
-    // Skip early pruning when in check
+    // Skip early pruning when in check; avoid propagating VALUE_NONE from ply < 0
     if (ss->inCheck)
-        ss->staticEval = eval = (ss - 2)->staticEval;
+        ss->staticEval = eval = is_valid((ss - 2)->staticEval) ? (ss - 2)->staticEval : VALUE_ZERO;
     else if (excludedMove)
         unadjustedStaticEval = eval = ss->staticEval;
     else if (ss->ttHit)
