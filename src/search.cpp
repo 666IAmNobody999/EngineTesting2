@@ -220,7 +220,14 @@ void Search::Worker::start_searching() {
     // Check for an instant cached Cloud EGTB hit before starting helper threads.
     main_manager()->poll_cloud_egtb(*this);
     bool uciPvSent = false;
-    if (!threads.stop)
+    if (!threads.stop && !main_manager()->ponder
+        && main_manager()->checkMateSolver.has_cached_proof()
+        && !Skill(options["Skill Level"], Skill::human_elo(options)).enabled()
+        && main_manager()->try_cached_check_mate(*this))
+    {
+        uciPvSent = true;
+    }
+    else if (!threads.stop)
     {
         // Main thread starts non-main threads, and begins own search
         threads.start_searching();
@@ -1942,6 +1949,7 @@ void Search::Worker::clear() {
     {
         main_manager()->humanMissed  = 0;
         main_manager()->humanMatePly = 0;
+        main_manager()->checkMateSolver.clear_cache();
     }
 
     mainHistory.fill(-5);
@@ -3504,17 +3512,39 @@ void SearchManager::maybe_start_check_mate_solver(Search::Worker& worker, Depth 
     checkMateSolver.start(worker.rootPos.fen(), allowed, worker.threads.stop);
 }
 
-bool SearchManager::poll_check_mate_solver(Search::Worker& worker) {
-    std::vector<Move> pv;
-    if (!checkMateSolver.poll_result(pv) || pv.empty())
+bool SearchManager::apply_check_mate_pv(Search::Worker&          worker,
+                                        const std::vector<Move>& pv,
+                                        bool                     isAttacker) {
+    if (pv.empty())
         return false;
 
     auto it = std::find(worker.rootMoves.begin(), worker.rootMoves.end(), pv[0]);
     if (it == worker.rootMoves.end())
         return false;
 
+    // Store the entire verified PV into the main TranspositionTable (Hash) so
+    // subsequent positions along the line immediately hit exact mate entries.
+    {
+        Position               tp;
+        std::vector<StateInfo> tsts(pv.size() + 2);
+        tp.set(worker.rootPos.fen(), &tsts[0]);
+        for (size_t i = 0; i < pv.size(); ++i)
+        {
+            const int   remPlies     = int(pv.size() - i);
+            const bool  attackerTurn = isAttacker ? (i % 2 == 0) : (i % 2 == 1);
+            const Value val          = attackerTurn ? mate_in(remPlies) : mated_in(remPlies);
+            const Depth d            = Depth(std::min(int(MAX_PLY - 1), remPlies));
+            auto [ttHit, ttData, ttWriter] = worker.tt.probe(tp.key());
+            (void) ttHit;
+            (void) ttData;
+            ttWriter.write(tp.key(), val, true, BOUND_EXACT, d, pv[i], VALUE_NONE,
+                           worker.tt.generation());
+            tp.do_move(pv[i], tsts[i + 1]);
+        }
+    }
+
     const int   matePlies = int(pv.size());
-    const Value mateVal   = mate_in(matePlies);
+    const Value mateVal   = isAttacker ? mate_in(matePlies) : mated_in(matePlies);
 
     it->score = it->uciScore = it->previousScore = mateVal;
     it->selDepth                                 = std::max(it->selDepth, matePlies);
@@ -3528,12 +3558,40 @@ bool SearchManager::poll_check_mate_solver(Search::Worker& worker) {
     if (it != worker.rootMoves.begin())
         std::rotate(worker.rootMoves.begin(), it, it + 1);
 
-    checkMateFound = true;
+    worker.rootDepth = std::max(worker.rootDepth, Depth(matePlies));
+    checkMateFound   = true;
 
-    sync_cout << "info string CheckMateSolver: verified mate in " << ((matePlies + 1) / 2)
-              << " (" << matePlies << " plies)" << sync_endl;
-    output_pv(worker, worker.threads, worker.tt, std::max(worker.rootDepth, Depth(matePlies)));
+    sync_cout << "info string CheckMateSolver: verified "
+              << (isAttacker ? "mate in " : "mated in ") << ((matePlies + 1) / 2) << " ("
+              << matePlies << " plies)" << sync_endl;
+    output_pv(worker, worker.threads, worker.tt, worker.rootDepth);
     return true;
+}
+
+bool SearchManager::try_cached_check_mate(Search::Worker& worker) {
+    if (worker.rootMoves.empty())
+        return false;
+
+    std::vector<Move> allowed;
+    allowed.reserve(worker.rootMoves.size());
+    for (const auto& rm : worker.rootMoves)
+        if (!rm.pv.empty())
+            allowed.push_back(rm.pv[0]);
+
+    std::vector<Move> pv;
+    bool              isAttacker = true;
+    if (!checkMateSolver.try_cached_proof(worker.rootPos, allowed, pv, isAttacker))
+        return false;
+
+    return apply_check_mate_pv(worker, pv, isAttacker);
+}
+
+bool SearchManager::poll_check_mate_solver(Search::Worker& worker) {
+    std::vector<Move> pv;
+    if (!checkMateSolver.poll_result(pv) || pv.empty())
+        return false;
+
+    return apply_check_mate_pv(worker, pv);
 }
 
 void SearchManager::check_time(Search::Worker& worker) {

@@ -493,6 +493,10 @@ class SearchManager {
     void check_time(Search::Worker& worker);
     void poll_cloud_egtb(Search::Worker& worker);
     void maybe_start_check_mate_solver(Search::Worker& worker, Depth depth);
+    bool try_cached_check_mate(Search::Worker& worker);
+    bool apply_check_mate_pv(Search::Worker& worker,
+                             const std::vector<Move>& pv,
+                             bool isAttacker = true);
     bool poll_check_mate_solver(Search::Worker& worker);
 
     void output_pv(Search::Worker&           worker,

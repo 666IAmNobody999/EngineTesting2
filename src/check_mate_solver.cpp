@@ -48,6 +48,7 @@ struct TTBucket {
 struct SolverContext {
     std::vector<TTBucket>        tt;
     std::unordered_map<Key, Move> provenMoves;
+    std::unordered_map<Key, Move> verifiedProofMoves;
     Key                          pathKeys[MAX_VERIFY_PLY + 8]{};
     StateInfo                    sts[MAX_VERIFY_PLY + 8]{};
     std::vector<Move>            allowedRootMoves;
@@ -369,6 +370,156 @@ struct SolverContext {
             longestPV.clear();
             longestPV.push_back(m);
             longestPV.insert(longestPV.end(), sub.begin(), sub.end());
+            verifyMemo[k]         = longestPV;
+            verifiedProofMoves[k] = m;
+            return true;
+        }
+    }
+};
+
+bool verify_linear_pv(const std::string&       fen,
+                      const std::vector<Move>& pv,
+                      bool                     attackerToMove = true) {
+    if (pv.empty() || ((pv.size() & 1U) != (attackerToMove ? 1U : 0U)))
+        return false;
+
+    Position               vp;
+    std::vector<StateInfo> vsts(pv.size() + 2);
+    std::vector<Key>       vkeys(pv.size() + 2);
+    vp.set(fen, &vsts[0]);
+    vkeys[0] = vsts[0].key;
+
+    for (size_t i = 0; i < pv.size(); ++i)
+    {
+        if (vp.rule60_count() >= 120)
+            return false;
+        vp.do_move(pv[i], vsts[i + 1]);
+        vkeys[i + 1] = vsts[i + 1].key;
+        for (size_t j = (i + 1) & 1U; j < i + 1; j += 2)
+            if (vkeys[j] == vkeys[i + 1])
+                return false;
+    }
+
+    return MoveList<ALL>(vp).size() == 0 && vp.rule60_count() <= 120;
+}
+
+struct CachedProofVerifier {
+    const std::unordered_map<Key, Move>&       provenMoves;
+    const std::vector<Move>&                   allowedRootMoves;
+    Key                                        pathKeys[MAX_VERIFY_PLY + 8]{};
+    StateInfo                                  sts[MAX_VERIFY_PLY + 8]{};
+    std::unordered_map<Key, std::vector<Move>> verifyMemo;
+
+    CachedProofVerifier(const std::unordered_map<Key, Move>& pm,
+                        const std::vector<Move>&             allowed) :
+        provenMoves(pm),
+        allowedRootMoves(allowed) {}
+
+    bool in_path(Key k, int ply) const {
+        for (int i = ply - 2; i >= 0; i -= 2)
+            if (pathKeys[i] == k)
+                return true;
+        return false;
+    }
+
+    bool verify(Position& pos, bool isAttacker, int ply, std::vector<Move>& longestPV) {
+        if (ply > MAX_VERIFY_PLY)
+            return false;
+
+        Key k         = sts[ply].key;
+        pathKeys[ply] = k;
+
+        if (auto mit = verifyMemo.find(k); mit != verifyMemo.end())
+        {
+            if (ply + int(mit->second.size()) > MAX_VERIFY_PLY)
+                return false;
+            longestPV = mit->second;
+            return true;
+        }
+
+        if (!isAttacker)
+        {
+            MoveList<ALL> ml(pos);
+            if (ml.size() == 0)
+            {
+                longestPV.clear();
+                return pos.rule60_count() <= 120;
+            }
+            if (pos.rule60_count() >= 120)
+                return false;
+
+            std::vector<Move> bestSub;
+            for (const auto& m : ml)
+            {
+                pos.do_move(m, sts[ply + 1]);
+                if (in_path(sts[ply + 1].key, ply + 1))
+                {
+                    pos.undo_move(m);
+                    return false;
+                }
+                std::vector<Move> sub;
+                bool              ok = verify(pos, true, ply + 1, sub);
+                pos.undo_move(m);
+                if (!ok)
+                    return false;
+                if (sub.size() + 1 > bestSub.size())
+                {
+                    bestSub.clear();
+                    bestSub.push_back(m);
+                    bestSub.insert(bestSub.end(), sub.begin(), sub.end());
+                }
+            }
+            longestPV     = std::move(bestSub);
+            verifyMemo[k] = longestPV;
+            return true;
+        }
+        else
+        {
+            if (pos.rule60_count() >= 120)
+                return false;
+
+            auto it = provenMoves.find(k);
+            if (it == provenMoves.end())
+                return false;
+            Move m = it->second;
+
+            bool legalCheck = false;
+            if (ply == 0)
+            {
+                for (Move rm : allowedRootMoves)
+                    if (rm == m && pos.gives_check(rm))
+                    {
+                        legalCheck = true;
+                        break;
+                    }
+            }
+            else
+            {
+                for (const auto& lm : MoveList<ALL>(pos))
+                    if (lm == m && pos.gives_check(lm))
+                    {
+                        legalCheck = true;
+                        break;
+                    }
+            }
+            if (!legalCheck)
+                return false;
+
+            pos.do_move(m, sts[ply + 1]);
+            if (in_path(sts[ply + 1].key, ply + 1))
+            {
+                pos.undo_move(m);
+                return false;
+            }
+            std::vector<Move> sub;
+            bool              ok = verify(pos, false, ply + 1, sub);
+            pos.undo_move(m);
+            if (!ok)
+                return false;
+
+            longestPV.clear();
+            longestPV.push_back(m);
+            longestPV.insert(longestPV.end(), sub.begin(), sub.end());
             verifyMemo[k] = longestPV;
             return true;
         }
@@ -453,6 +604,91 @@ bool CheckMateSolver::poll_result(std::vector<Move>& outPv) {
     return true;
 }
 
+void CheckMateSolver::clear_cache() {
+    std::lock_guard<std::mutex> lk(resultMutex);
+    cachedProof.clear();
+    hasCache.store(false, std::memory_order_release);
+}
+
+bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
+                                       const std::vector<Move>& allowedRootMoves,
+                                       std::vector<Move>&       outPv,
+                                       bool&                    outIsAttacker) {
+    if (!hasCache.load(std::memory_order_acquire) || allowedRootMoves.empty()
+        || rootPos.rule60_count() >= 120)
+        return false;
+
+    const std::string fen = rootPos.fen();
+    auto              pos = std::make_unique<Position>();
+    StateInfo         st0;
+    pos->set(fen, &st0);
+    const Key rootRawKey = st0.key;
+
+    bool                          isAttacker = false;
+    std::unordered_map<Key, Move> proofCopy;
+    {
+        std::lock_guard<std::mutex> lk(resultMutex);
+        if (cachedProof.find(rootRawKey) != cachedProof.end())
+        {
+            isAttacker = true;
+            proofCopy  = cachedProof;
+        }
+        else if (pos->checkers())
+        {
+            // Defender-to-move position in check: every legal evasion must land
+            // in the cached attacker proof tree.
+            MoveList<ALL> ml(*pos);
+            if (ml.size() == 0)
+                return false;
+            bool      allInProof = true;
+            StateInfo st1;
+            for (const auto& m : ml)
+            {
+                pos->do_move(m, st1);
+                bool hit = cachedProof.find(st1.key) != cachedProof.end();
+                pos->undo_move(m);
+                if (!hit)
+                {
+                    allInProof = false;
+                    break;
+                }
+            }
+            if (!allInProof)
+                return false;
+            isAttacker = false;
+            proofCopy  = cachedProof;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    auto verifier = std::make_unique<CachedProofVerifier>(proofCopy, allowedRootMoves);
+    pos->set(fen, &verifier->sts[0]);
+
+    std::vector<Move> pv;
+    if (!verifier->verify(*pos, isAttacker, 0, pv) || !verify_linear_pv(fen, pv, isAttacker))
+        return false;
+
+    if (!isAttacker)
+    {
+        bool allowed = false;
+        for (Move rm : allowedRootMoves)
+            if (rm == pv[0])
+            {
+                allowed = true;
+                break;
+            }
+        if (!allowed)
+            return false;
+    }
+
+    outIsAttacker = isAttacker;
+    outPv         = std::move(pv);
+    return true;
+}
+
 void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves) {
 #ifdef _WIN32
     // Keep desktop/mouse/keyboard responsiveness strictly prioritized.
@@ -470,41 +706,20 @@ void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves) {
 
         if (ctx->can_mate(pos, true, 0, d) && !ctx->aborted)
         {
+            ctx->verifyMemo.clear();
+            ctx->verifiedProofMoves.clear();
             std::vector<Move> pv;
-            if (ctx->verify_proof(pos, true, 0, pv) && !pv.empty() && (pv.size() & 1U) == 1U)
+            if (ctx->verify_proof(pos, true, 0, pv) && verify_linear_pv(fen, pv, true))
             {
-                // Final linear check on the extracted PV itself for 0 repetitions & rule60.
-                Position               vp;
-                std::vector<StateInfo> vsts(pv.size() + 2);
-                std::vector<Key>       vkeys(pv.size() + 2);
-                vp.set(fen, &vsts[0]);
-                vkeys[0]   = vsts[0].key;
-                bool clean = true;
-                for (size_t i = 0; i < pv.size(); ++i)
+                std::lock_guard<std::mutex> lk(resultMutex);
+                verifiedPv = std::move(pv);
+                if (!ctx->verifiedProofMoves.empty() && ctx->verifiedProofMoves.size() <= 65536)
                 {
-                    if (vp.rule60_count() >= 120)
-                    {
-                        clean = false;
-                        break;
-                    }
-                    vp.do_move(pv[i], vsts[i + 1]);
-                    vkeys[i + 1] = vsts[i + 1].key;
-                    for (size_t j = (i + 1) & 1U; j < i + 1; j += 2)
-                        if (vkeys[j] == vkeys[i + 1])
-                        {
-                            clean = false;
-                            break;
-                        }
-                    if (!clean)
-                        break;
+                    cachedProof = std::move(ctx->verifiedProofMoves);
+                    hasCache.store(true, std::memory_order_release);
                 }
-                if (clean && MoveList<ALL>(vp).size() == 0 && vp.rule60_count() <= 120)
-                {
-                    std::lock_guard<std::mutex> lk(resultMutex);
-                    verifiedPv = std::move(pv);
-                    resultReady.store(true, std::memory_order_release);
-                    break;
-                }
+                resultReady.store(true, std::memory_order_release);
+                break;
             }
         }
     }

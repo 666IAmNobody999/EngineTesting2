@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "types.h"
@@ -51,6 +52,19 @@ class CheckMateSolver {
 
     bool started() const { return launched.load(std::memory_order_relaxed); }
 
+    bool has_cached_proof() const { return hasCache.load(std::memory_order_acquire); }
+
+    // Fast O(1) lookup + independent verification against the cached proof tree
+    // from a previously solved position (e.g. after stepping forward along the PV
+    // or any defender evasion in the proof tree).
+    bool try_cached_proof(const Position&          rootPos,
+                          const std::vector<Move>& allowedRootMoves,
+                          std::vector<Move>&       outPv,
+                          bool&                    outIsAttacker);
+
+    // Clear the cached proof tree (called on Clear Hash / ucinewgame).
+    void clear_cache();
+
    private:
     void run(std::string fen, std::vector<Move> allowedRootMoves);
 
@@ -58,11 +72,13 @@ class CheckMateSolver {
     std::atomic<bool>        localStop{false};
     std::atomic<bool>        resultReady{false};
     std::atomic<bool>        resultConsumed{false};
+    std::atomic<bool>        hasCache{false};
     const std::atomic<bool>* externalStop = nullptr;
 
-    std::mutex        resultMutex;
-    std::vector<Move> verifiedPv;
-    std::thread       workerThread;
+    std::mutex                    resultMutex;
+    std::vector<Move>             verifiedPv;
+    std::unordered_map<Key, Move> cachedProof;
+    std::thread                   workerThread;
 };
 
 }  // namespace Stockfish
