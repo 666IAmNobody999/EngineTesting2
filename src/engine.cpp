@@ -726,6 +726,20 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "Avoid_Repetition", Option(true));
 
+    // Avoid_Exchange: when enabled and at least +100 cp ahead, penalizes lines
+    // where both sides trade major pieces (rooks, knights, cannons), steering
+    // away from voluntary exchanges while still allowing free captures, forced
+    // recaptures, and forced checkmates. Automatically disabled in BareKing,
+    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
+    // BestMove when an engine match / league / Elo test is detected
+    // (WinPerf::is_engine_match()).
+    options.add(  //
+      "Avoid_Exchange", Option(false, [this](const Option&) {
+          lastAvoidExchangeSig = -1;
+          search_clear();
+          return std::nullopt;
+      }));
+
     // Avoid_Sixty_Move_Draw: when materially ahead and the natural-move limit is
     // a few plies away, only captures (or moves that offer the opponent a capture)
     // are searched, skipping those that lose by force or by more than 200 cp.
@@ -1102,6 +1116,17 @@ void Engine::go(Search::LimitsType& limits) {
               && !limits.nodes && !limits.mate);
         FortressConfig::detect(pos, isAnalysis);
     }
+    if (bool(options["Avoid_Exchange"]))
+    {
+        const int sig = (pos.count<ROOK>(WHITE) << 12)
+                      | ((pos.count<KNIGHT>(WHITE) + pos.count<CANNON>(WHITE)) << 8)
+                      | (pos.count<ROOK>(BLACK) << 4)
+                      | (pos.count<KNIGHT>(BLACK) + pos.count<CANNON>(BLACK))
+                      | (int(pos.side_to_move()) << 16);
+        if (lastAvoidExchangeSig != -1 && lastAvoidExchangeSig != sig)
+            tt.clear(threads);
+        lastAvoidExchangeSig = sig;
+    }
     threads.start_thinking(pos, states, limits);
 }
 
@@ -1235,6 +1260,7 @@ void Engine::new_game_state() {
     gameBaseTime = 0;
     gamePonder   = false;
     gameLastPly  = -1;
+    lastAvoidExchangeSig = -1;
 }
 
 void Engine::new_game() {

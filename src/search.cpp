@@ -398,6 +398,21 @@ bool Search::Worker::iterative_deepening() {
                       && !(limits.engineMatch && attackMode == AttackMode::BEST_MOVE);
     avoidRepetition    = false;
 
+    // Avoid_Exchange: disabled automatically in BareKing, HumanLikeBareKing,
+    // ForcedDraw, IronPawn, and DoubleIronSlider, and in BestMove when an
+    // engine match / league / Elo test is detected (matching Avoid_Repetition).
+    rootMajorOur          = major_piece_weight(rootPos, rootColor);
+    rootMajorOpp          = major_piece_weight(rootPos, ~rootColor);
+    avoidExchangeOpt      = bool(options["Avoid_Exchange"])
+                         && !Attack::bare_king(attackMode)
+                         && attackMode != AttackMode::FORCED_DRAW
+                         && attackMode != AttackMode::IRON_PAWN
+                         && options["Attack Mode"] != "DoubleIronSlider"
+                         && !(limits.engineMatch && attackMode == AttackMode::BEST_MOVE)
+                         && rootMajorOur > 0 && rootMajorOpp > 0;
+    avoidExchange          = false;
+    avoidExchangeLockedOff = false;
+
     // Forced Draw picks, among several root moves, the one closest to a draw.
     if (attackMode == AttackMode::FORCED_DRAW)
         multiPV = std::max(multiPV, Attack::DrawMultiPV);
@@ -537,6 +552,28 @@ bool Search::Worker::iterative_deepening() {
         avoidRepetition =
           avoidRepetitionOpt
           && UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos) >= Attack::AvoidRepetitionCp;
+
+        // Avoid_Exchange: activate once an unshaped search reaches at least
+        // AvoidExchangeCp (+100 cp), matching Avoid_Repetition. Wait until
+        // depth 5 (or limits.depth if shallower) so depth-1 tactical noise
+        // does not trigger prematurely, and latch off if deeper search reveals
+        // a clear disadvantage (< -150 cp) to prevent oscillation.
+        if (avoidExchangeOpt && !avoidExchangeLockedOff)
+        {
+            const int minDepth = limits.depth ? std::min<int>(5, limits.depth) : 5;
+            const int bestCp   = UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos);
+            if (!avoidExchange)
+            {
+                if (rootDepth >= minDepth && bestCp >= Attack::AvoidExchangeCp)
+                    avoidExchange = true;
+            }
+            else if (bestCp < -150)
+            {
+                avoidExchange          = false;
+                avoidExchangeLockedOff = true;
+            }
+            evalShaping = Attack::bare_king(attackMode) || avoidExchange;
+        }
 
         usize pvFirst = 0;
         pvLast        = rootMoves.size();
@@ -3285,7 +3322,33 @@ Value Search::Worker::evaluate(const Position& pos) {
     Value v = Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
     if (!evalShaping) [[likely]]
         return v;
-    return Attack::bare_king(attackMode) ? attack_shape_eval(v, pos) : v;
+    if (Attack::bare_king(attackMode))
+        return attack_shape_eval(v, pos);
+    return avoidExchange ? avoid_exchange_eval(v, pos) : v;
+}
+
+int Search::Worker::major_piece_weight(const Position& pos, Color c) {
+    return int(Attack::AvoidExchangeRook) * pos.count<ROOK>(c)
+         + int(Attack::AvoidExchangeMinor) * (pos.count<KNIGHT>(c) + pos.count<CANNON>(c));
+}
+
+// Avoid_Exchange: penalizes lines where both sides trade major pieces (rooks,
+// knights, cannons) relative to the root position. Free captures (ourLost == 0)
+// and forced recaptures of a piece already lost before the root (ourLost == 0)
+// incur zero penalty; forced exchanges during search remain preferred over
+// losing a full piece because the penalty is capped below minor-piece value.
+Value Search::Worker::avoid_exchange_eval(Value v, const Position& pos) const {
+    const int ourLost = std::max(0, rootMajorOur - major_piece_weight(pos, rootColor));
+    const int oppLost = std::max(0, rootMajorOpp - major_piece_weight(pos, ~rootColor));
+    const int traded  = std::min(ourLost, oppLost);
+    if (traded == 0)
+        return v;
+
+    const int   penalty = std::min(traded, int(Attack::AvoidExchangeMaxPenalty));
+    const Color stm     = pos.side_to_move();
+    Value       e       = stm == rootColor ? v : -v;  // root side's point of view
+    e                   = std::max(e - penalty, -VALUE_MATE_IN_MAX_PLY + 1);
+    return stm == rootColor ? e : -e;
 }
 
 

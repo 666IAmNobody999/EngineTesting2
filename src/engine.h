@@ -150,6 +150,7 @@ class Engine {
     bool      gamePonder   = false;  // a go ponder was received in this game
     bool      sixtyFastGame = false;  // 0-1 s per move, 1 min + 0 game or analysis
     int       gameLastPly  = -1;
+    int       lastAvoidExchangeSig = -1;
 
     // Last position passed to set_position(), so toggling Attack Mode = IronPawn
     // mid-game immediately recomputes the iron pawn state without waiting for a new position.

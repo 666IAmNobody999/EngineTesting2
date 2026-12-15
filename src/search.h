@@ -252,6 +252,13 @@ namespace Attack {
 constexpr Value AvoidRepetitionValue = 20000;
 // Avoid_Repetition applies only while the best score is at least this (cp).
 constexpr int AvoidRepetitionCp = 100;
+// Avoid_Exchange: applies only while at least this far ahead (cp), matching
+// Avoid_Repetition. Penalizes symmetric trading of major pieces (rook, knight,
+// cannon) in internal Value units (~420 internal units ~= 100 cp in middlegame).
+constexpr int   AvoidExchangeCp         = 100;
+constexpr Value AvoidExchangeRook       = 480;  // ~115 cp per rook traded
+constexpr Value AvoidExchangeMinor      = 280;  // ~67 cp per knight/cannon traded
+constexpr Value AvoidExchangeMaxPenalty = 960;  // ~230 cp cap (safely below losing a piece)
 // Which behaviours a mode switches on
 constexpr bool bare_king(AttackMode m) {
     return m == AttackMode::BARE_KING || m == AttackMode::HUMAN_LIKE_BARE_KING;
@@ -629,11 +636,18 @@ class Worker {
     AttackMode attackMode = AttackMode::BEST_MOVE;
     bool       avoidRepetition = false;
     bool       avoidRepetitionOpt = false;
-    bool       evalShaping = false;  // Bare King reshapes the evaluation
+    bool       avoidExchange = false;
+    bool       avoidExchangeOpt = false;
+    bool       avoidExchangeLockedOff = false;
+    int        rootMajorOur = 0;
+    int        rootMajorOpp = 0;
+    bool       evalShaping = false;  // Bare King or Avoid_Exchange reshapes the evaluation
 
-    // Bare King helpers (see AttackMode). Both are no-ops in BEST_MOVE mode.
-    Value attack_shape_eval(Value v, const Position& pos) const;
-    Value attack_shape_win(Value v, const Position& pos, int ply) const;
+    // Bare King / Avoid_Exchange helpers.
+    Value      attack_shape_eval(Value v, const Position& pos) const;
+    Value      attack_shape_win(Value v, const Position& pos, int ply) const;
+    static int major_piece_weight(const Position& pos, Color c);
+    Value      avoid_exchange_eval(Value v, const Position& pos) const;
     bool      seekMate     = false;
     bool      analysisMode = false;
     Value     rootDelta;
