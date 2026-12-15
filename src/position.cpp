@@ -1635,6 +1635,10 @@ ChaseMap Position::chased(Color c) {
                     undo_move(m, captured, id);
                 }
 
+                if (trueChase && RuleConfig::repetitionRule == RuleConfig::RepetitionRule::CHINESE)
+                    if (has_hidden_root(m))
+                        trueChase = false;
+
                 if (trueChase)
                 {
                     // Exclude mutual/symmetric attacks except pins.
@@ -1656,6 +1660,161 @@ ChaseMap Position::chased(Color c) {
     std::swap(c, sideToMove);
 
     return chase;
+}
+
+
+namespace {
+
+constexpr int hidden_root_piece_val(PieceType pt) {
+    switch (pt)
+    {
+    case ROOK :
+        return 9;
+    case CANNON :
+    case KNIGHT :
+        return 4;
+    case PAWN :
+    case BISHOP :
+    case ADVISOR :
+        return 2;
+    default :
+        return 0;
+    }
+}
+
+}  // namespace
+
+// ChineseRule (2020 版《象棋竞赛规则》24.3 & 24.15):
+// Detects "暗根" (hidden root) — after the hypothetical capture `captureMove`,
+// the victim's side can force checkmate or win back the capturing piece via
+// 1..3 consecutive checks with non-negative net material balance.
+bool Position::hidden_root_check(
+  Square targetSq, int balance, int depth, int maxChecks, int& nodesLeft) {
+    if (depth >= maxChecks || nodesLeft <= 0)
+        return false;
+
+    for (const auto& chk : MoveList<ALL>(*this))
+    {
+        if (!gives_check(chk))
+            continue;
+        if (--nodesLeft <= 0)
+            return false;
+
+        const bool capturedTarget = (chk.to_sq() == targetSq);
+        const int  chkGain        = hidden_root_piece_val(type_of(piece_on(chk.to_sq())));
+
+        StateInfo chkSt;
+        do_move(chk, chkSt);
+
+        bool allDefeated = true;
+        for (const auto& ev : MoveList<ALL>(*this))
+        {
+            const int    evLoss     = hidden_root_piece_val(type_of(piece_on(ev.to_sq())));
+            const Square nextTarget = capturedTarget
+                                      ? SQ_NONE
+                                      : (ev.from_sq() == targetSq ? ev.to_sq() : targetSq);
+            const int    nextBal    = balance + chkGain - evLoss;
+
+            StateInfo evSt;
+            do_move(ev, evSt);
+
+            bool evDefeated = false;
+            if (nextTarget == SQ_NONE)
+                evDefeated = (nextBal >= 0);
+            else if (piece_on(nextTarget) != NO_PIECE
+                     && color_of(piece_on(nextTarget)) == ~sideToMove)
+            {
+                const int targetVal = hidden_root_piece_val(type_of(piece_on(nextTarget)));
+                if (nextBal + targetVal >= 0)
+                {
+                    Bitboard capAttackers =
+                      attackers_to(nextTarget, pieces()) & pieces(sideToMove);
+                    while (capAttackers)
+                    {
+                        Square s = pop_lsb(capAttackers);
+                        Move   cap(s, nextTarget);
+                        if (!legal(cap))
+                            continue;
+
+                        const int moverVal = hidden_root_piece_val(type_of(piece_on(s)));
+                        if (nextBal + targetVal - moverVal >= 0)
+                        {
+                            evDefeated = true;
+                            break;
+                        }
+
+                        StateInfo capSt;
+                        do_move(cap, capSt);
+                        bool     recapturable = false;
+                        Bitboard recs =
+                          attackers_to(nextTarget, pieces()) & pieces(sideToMove);
+                        while (recs)
+                        {
+                            Square r = pop_lsb(recs);
+                            if (legal(Move(r, nextTarget)))
+                            {
+                                recapturable = true;
+                                break;
+                            }
+                        }
+                        undo_move(cap);
+
+                        if (!recapturable)
+                        {
+                            evDefeated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!evDefeated && depth + 1 < maxChecks && nodesLeft > 0)
+                evDefeated =
+                  hidden_root_check(nextTarget, nextBal, depth + 1, maxChecks, nodesLeft);
+
+            undo_move(ev);
+
+            if (!evDefeated)
+            {
+                allDefeated = false;
+                break;
+            }
+        }
+
+        undo_move(chk);
+
+        if (allDefeated)
+            return true;
+    }
+
+    return false;
+}
+
+bool Position::has_hidden_root(Move captureMove) {
+    // Prepare a temporary StateInfo consistent with the (possibly swapped) sideToMove.
+    StateInfo* origSt = st;
+    StateInfo  rootSt = *origSt;
+    st                = &rootSt;
+    st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
+    set_extra_bitboards();
+
+    if (!legal(captureMove))
+    {
+        st = origSt;
+        return false;
+    }
+
+    const int victimVal = hidden_root_piece_val(type_of(piece_on(captureMove.to_sq())));
+    StateInfo capSt;
+    do_move(captureMove, capSt);
+
+    int        nodesLeft = 128;
+    const bool found =
+      hidden_root_check(captureMove.to_sq(), -victimVal, 0, 3, nodesLeft);
+
+    undo_move(captureMove);
+    st = origSt;
+    return found;
 }
 
 

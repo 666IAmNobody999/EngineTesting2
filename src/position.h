@@ -380,6 +380,8 @@ class Position {
     // pre-existing checkers on our own king), so that we only flag moves that
     // create NEW attacks on the king. Shared by all chasing detectors.
     bool                  chase_legal(Move m, Bitboard b = 0) const;
+    bool                  has_hidden_root(Move captureMove);
+    bool                  hidden_root_check(Square targetSq, int balance, int depth, int maxChecks, int& nodesLeft);
     SkyChaseMap           sky_chased(Color c);
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
