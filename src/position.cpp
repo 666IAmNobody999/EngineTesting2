@@ -59,7 +59,7 @@ RepetitionRule repetitionRule  = RepetitionRule::YITIAN;
 RepetitionRule repetitionRule  = RepetitionRule::ASIAN;
 #endif
 DrawRule       drawRule        = DrawRule::NONE;
-int            mateThreatDepth = 1;
+int            mateThreatDepth = 4;
 bool           skySearchChase  = false;
 bool           sixtyMoveRule   = true;
 int            rule60MaxPly    = 120;
@@ -1604,8 +1604,14 @@ ChaseMap Position::chased(Color c) {
         while (candidates)
         {
             Square to = pop_lsb(candidates);
-            if (chase_legal(Move(from, to), checkUs))
+            Move   m  = Move(from, to);
+            if (chase_legal(m, checkUs))
+            {
+                if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::CHINESE
+                    && chinese_capture_is_suicide(m))
+                    continue;
                 chase |= make_chase(idBoard[to], idBoard[from]);
+            }
         }
 
         // Attacks against potentially unprotected pieces.
@@ -1622,22 +1628,34 @@ ChaseMap Position::chased(Color c) {
                 Bitboard recaptures = attackers_to(to, (pieces() ^ from) | to) & pieces(~sideToMove);
                 if (recaptures)
                 {
-                    const auto [captured, id] = do_move(m);
-                    while (recaptures)
+                    if (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::CHINESE)
                     {
-                        Square s = pop_lsb(recaptures);
-                        if (chase_legal(Move(s, to), checkThem))
-                        {
+                        if (chinese_is_protected(m))
                             trueChase = false;
-                            break;
-                        }
                     }
-                    undo_move(m, captured, id);
+                    else
+                    {
+                        const auto [captured, id] = do_move(m);
+                        while (recaptures)
+                        {
+                            Square s = pop_lsb(recaptures);
+                            if (chase_legal(Move(s, to), checkThem))
+                            {
+                                trueChase = false;
+                                break;
+                            }
+                        }
+                        undo_move(m, captured, id);
+                    }
                 }
 
                 if (trueChase && RuleConfig::repetitionRule == RuleConfig::RepetitionRule::CHINESE)
-                    if (has_hidden_root(m))
+                {
+                    if (has_hidden_root(m)
+                        || chinese_capture_is_suicide(m)
+                        || chinese_is_defensive_hold_chase(from, to, sideToMove))
                         trueChase = false;
+                }
 
                 if (trueChase)
                 {
@@ -1818,21 +1836,349 @@ bool Position::has_hidden_root(Move captureMove) {
 }
 
 
-// Calculates whether the side to move has a forced checking mate threat within the configured depth.
-// Used by ChineseRule (Mate Threat Depth) and QiZheRule (always 1: 一步杀).
-// QiZheRule always uses maxDepth 1 (一步杀: a check that cannot be answered).
-bool Position::has_mate_threat(Depth d, int maxDepth) {
+// ChineseRule helper: returns true if sideToMove can force checkmate in at most
+// maxChecks consecutive checking moves (bounded by nodesLeft).
+bool Position::has_forced_mate_in(int maxChecks, int& nodesLeft) {
+    if (nodesLeft <= 0 || maxChecks <= 0)
+        return false;
+    --nodesLeft;
 
-    if (d == -1)
+    for (const auto& m : MoveList<ALL>(*this))
     {
-        StateInfo nullSt;
-        do_null_move(nullSt);
-        bool mateThreat = has_mate_threat(0, maxDepth);
-        undo_null_move();
-        return mateThreat;
+        if (!gives_check(m))
+            continue;
+
+        StateInfo chkSt;
+        do_move(m, chkSt);
+
+        MoveList<ALL> evasions(*this);
+        if (evasions.size() == 0)
+        {
+            undo_move(m);
+            return true;  // checkmate!
+        }
+
+        if (maxChecks > 1 && nodesLeft > 0)
+        {
+            bool allMated = true;
+            for (const auto& ev : evasions)
+            {
+                if (nodesLeft <= 0)
+                {
+                    allMated = false;
+                    break;
+                }
+                StateInfo evSt;
+                do_move(ev, evSt);
+                const bool mated = has_forced_mate_in(maxChecks - 1, nodesLeft);
+                undo_move(ev);
+                if (!mated)
+                {
+                    allMated = false;
+                    break;
+                }
+            }
+            if (allMated)
+            {
+                undo_move(m);
+                return true;
+            }
+        }
+
+        undo_move(m);
+        if (nodesLeft <= 0)
+            break;
+    }
+    return false;
+}
+
+
+// ChineseRule helper: exact capture-only minimax SEE on square `sq` (from
+// attackerColor's POV). Each side may stand pat or legally recapture on `sq`.
+int Position::chinese_see_on_square(Square sq, int balance, Color attackerColor, int depth, int& nodesLeft) {
+    if (depth >= 8 || nodesLeft <= 0)
+        return balance;
+    --nodesLeft;
+
+    const bool  maximizing = (sideToMove == attackerColor);
+    int         best       = balance;
+    const Piece targetPc   = piece_on(sq);
+    if (targetPc == NO_PIECE || color_of(targetPc) == sideToMove)
+        return balance;
+
+    const int gain = hidden_root_piece_val(type_of(targetPc));
+    Bitboard  caps = attackers_to(sq, pieces()) & pieces(sideToMove);
+    while (caps && nodesLeft > 0)
+    {
+        Square from = pop_lsb(caps);
+        Move   m(from, sq);
+        if (!legal(m))
+            continue;
+
+        StateInfo nextSt;
+        do_move(m, nextSt);
+        const int nextBal = maximizing ? (balance + gain) : (balance - gain);
+        const int score   = chinese_see_on_square(sq, nextBal, attackerColor, depth + 1, nodesLeft);
+        undo_move(m);
+
+        if (maximizing)
+            best = std::max(best, score);
+        else
+            best = std::min(best, score);
+    }
+    return best;
+}
+
+
+// ChineseRule (2020 Rules Ch. 6): determines whether the target of `captureMove`
+// has a TRUE root (真根). Returns false (NOT protected -> counts as chase) when:
+//   - Every legal recapture walks into a forced checkmate (假根, e.g. pinned to mate), OR
+//   - After every legal recapture, the attacker still wins net material on `to`
+//     (少根 / 長劫) or wins net material via a check-skewer (將軍抽吃劫子).
+bool Position::chinese_is_protected(Move captureMove) {
+    StateInfo* origSt = st;
+    StateInfo  rootSt = *origSt;
+    st                = &rootSt;
+    st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
+    set_extra_bitboards();
+
+    if (!legal(captureMove))
+    {
+        st = origSt;
+        return true;
     }
 
-    if (d >= maxDepth)
+    const Color attackerColor = sideToMove;
+    const Square to           = captureMove.to_sq();
+    const int    victimVal    = hidden_root_piece_val(type_of(piece_on(to)));
+    const int    attackerVal  = hidden_root_piece_val(type_of(piece_on(captureMove.from_sq())));
+
+    StateInfo capSt;
+    do_move(captureMove, capSt);
+
+    bool     hasTrueRoot = false;
+    Bitboard recaps      = attackers_to(to, pieces()) & pieces(sideToMove);
+    while (recaps)
+    {
+        Square s = pop_lsb(recaps);
+        Move   recap(s, to);
+        if (!legal(recap))
+            continue;
+
+        StateInfo recSt;
+        do_move(recap, recSt);
+
+        // 1. Fake root (假根): recapturing allows the attacker a forced checkmate.
+        int        mateNodes = 64;
+        const bool isFakeMate = has_forced_mate_in(2, mateNodes);
+        if (!isFakeMate)
+        {
+            // 2. Insufficient root (少根 / 長劫): check net SEE balance on `to`.
+            int       seeNodes = 32;
+            const int initBal  = victimVal - attackerVal;
+            const int seeBal   = chinese_see_on_square(to, initBal, attackerColor, 0, seeNodes);
+            if (seeBal <= 0)
+            {
+                // 3. Also check if attacker can win net material (> 0) via check-skewer
+                // after this recapture (利用將軍抽吃劫子).
+                int        chkNodes = 48;
+                const bool canSkewerWin =
+                  hidden_root_check(to, initBal - 1, 0, 2, chkNodes);
+                if (!canSkewerWin)
+                    hasTrueRoot = true;
+            }
+        }
+
+        undo_move(recap);
+        if (hasTrueRoot)
+            break;
+    }
+
+    undo_move(captureMove);
+    st = origSt;
+    return hasTrueRoot;
+}
+
+
+// ChineseRule: an attacker that cannot leave its defensive post without getting
+// immediately checkmated (離開要道即自殺) does not count as chasing.
+bool Position::chinese_capture_is_suicide(Move captureMove) {
+    StateInfo* origSt = st;
+    StateInfo  rootSt = *origSt;
+    st                = &rootSt;
+    st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
+    set_extra_bitboards();
+
+    if (!legal(captureMove))
+    {
+        st = origSt;
+        return true;
+    }
+
+    StateInfo capSt;
+    do_move(captureMove, capSt);
+    int        nodesLeft = 64;
+    const bool suicide   = has_forced_mate_in(2, nodesLeft);
+    undo_move(captureMove);
+
+    st = origSt;
+    return suicide;
+}
+
+
+// ChineseRule: when a side has ONLY ONE attacking piece (rook/knight/cannon/pawn),
+// chasing an opponent advisor or bishop while staying on a defensive draw-holding
+// post (守和要道) counts as an IDLE move (閒著), not a chase.
+bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) {
+    const PieceType victimType = type_of(piece_on(to));
+    if (victimType != ADVISOR && victimType != BISHOP)
+        return false;
+
+    const int ourAttackers = count<ROOK>(c) + count<KNIGHT>(c) + count<CANNON>(c) + count<PAWN>(c);
+    if (ourAttackers != 1)
+        return false;
+
+    const Color opp          = ~c;
+    const int   oppAttackers = count<ROOK>(opp) + count<KNIGHT>(opp) + count<CANNON>(opp) + count<PAWN>(opp);
+    if (oppAttackers == 0)
+        return false;
+
+    StateInfo* origSt  = st;
+    const Color origStm = sideToMove;
+    StateInfo  rootSt  = *origSt;
+    st                 = &rootSt;
+    sideToMove         = opp;
+    st->checkersBB     = checkers_to(c, king_square(opp));
+    set_extra_bitboards();
+
+    // First verify opponent does not already have an unstoppable checking mate
+    // with `from` present on its defensive post.
+    int        nodesWith = 96;
+    const bool mateWith  = has_forced_mate_in(3, nodesWith);
+    bool       isHold    = false;
+
+    if (!mateWith)
+    {
+        const Piece savedPc = piece_on(from);
+        remove_piece(from);
+        if (checkers_to(opp, king_square(c)))
+            isHold = true;  // directly shielding our king
+        else
+        {
+            st->checkersBB = checkers_to(c, king_square(opp));
+            set_extra_bitboards();
+            int nodesWithout = 128;
+            isHold           = has_forced_mate_in(3, nodesWithout);
+        }
+        put_piece(savedPc, from);
+    }
+
+    sideToMove = origStm;
+    st         = origSt;
+    return isHold;
+}
+
+
+// ChineseRule (長抽): returns a bitmask of opponent piece IDs that `c` threatens
+// to win with net material gain via a 1-check skewer (將軍抽吃) on the next turn.
+u16 Position::chinese_check_skewer_victims(Color c) {
+    StateInfo*  origSt  = st;
+    const Color origStm = sideToMove;
+    StateInfo   rootSt  = *origSt;
+    st                  = &rootSt;
+    sideToMove          = c;
+    st->checkersBB      = checkers_to(~c, king_square(c));
+    set_extra_bitboards();
+
+    u16 victims   = 0;
+    int nodesLeft = 96;
+
+    for (const auto& chk : MoveList<ALL>(*this))
+    {
+        if (nodesLeft <= 0)
+            break;
+        if (!gives_check(chk))
+            continue;
+        --nodesLeft;
+
+        const int chkGain =
+          capture(chk) ? hidden_root_piece_val(type_of(piece_on(chk.to_sq()))) : 0;
+
+        StateInfo chkSt;
+        do_move(chk, chkSt);
+
+        MoveList<ALL> evasions(*this);
+        if (evasions.size() == 0)
+        {
+            undo_move(chk);
+            continue;  // mate threat handled by has_mate_threat()
+        }
+
+        // Intersection across all legal evasions: a victim ID is threatened by
+        // this check-skewer only if EVERY legal evasion still allows `c` to win
+        // that victim with net material gain!
+        u16 commonVictims = 0xFFFF;
+        for (const auto& ev : evasions)
+        {
+            if (nodesLeft <= 0)
+            {
+                commonVictims = 0;
+                break;
+            }
+            --nodesLeft;
+
+            const int evLoss =
+              capture(ev) ? hidden_root_piece_val(type_of(piece_on(ev.to_sq()))) : 0;
+            const int balAfterEv = chkGain - evLoss;
+
+            StateInfo evSt;
+            do_move(ev, evSt);
+
+            u16 evVictims = 0;
+            for (const auto& cap : MoveList<ALL>(*this))
+            {
+                if (!capture(cap))
+                    continue;
+                const Square    to = cap.to_sq();
+                const PieceType pt = type_of(piece_on(to));
+                if (pt == KING || (pt == PAWN && !(HalfBB[c] & to)))
+                    continue;
+
+                const int gain = hidden_root_piece_val(pt);
+                if (balAfterEv + gain <= 0)
+                    continue;
+
+                StateInfo capSt;
+                do_move(cap, capSt);
+                int       seeNodes = 16;
+                const int net      = chinese_see_on_square(to, balAfterEv + gain, c, 0, seeNodes);
+                undo_move(cap);
+
+                if (net > 0 && !has_hidden_root(cap) && !chinese_capture_is_suicide(cap))
+                    evVictims |= u16(1) << idBoard[to];
+            }
+
+            undo_move(ev);
+            commonVictims &= evVictims;
+            if (!commonVictims)
+                break;
+        }
+
+        undo_move(chk);
+        victims |= commonVictims;
+    }
+
+    sideToMove = origStm;
+    st         = origSt;
+    return victims;
+}
+
+
+// Bounded consecutive-check mate DFS used by has_mate_threat().
+// Fail-safe on node exhaustion: returns false (never produces false-positive mate threats).
+bool Position::has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft) {
+
+    if (d >= maxDepth || nodesLeft <= 0)
         return false;
 
     StateInfo tempSt[2];
@@ -1841,16 +2187,25 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
         if (!gives_check(check))
             continue;
 
+        if (--nodesLeft <= 0)
+            return false;
+
         do_move(check, tempSt[0]);
         bool solvable = false;
 
-        for (const auto& evasion : MoveList<ALL>(*this))
+        if (d + 1 >= maxDepth)
+            // Leaf check: mate iff the defender has no legal evasion at all.
+            solvable = MoveList<ALL>(*this).size() > 0;
+        else
         {
-            do_move(evasion, tempSt[1]);
-            solvable = !has_mate_threat(d + 1, maxDepth);
-            undo_move(evasion);
-            if (solvable)
-                break;
+            for (const auto& evasion : MoveList<ALL>(*this))
+            {
+                do_move(evasion, tempSt[1]);
+                solvable = !has_mate_threat_dfs(d + 1, maxDepth, nodesLeft);
+                undo_move(evasion);
+                if (solvable)
+                    break;
+            }
         }
 
         undo_move(check);
@@ -1859,6 +2214,70 @@ bool Position::has_mate_threat(Depth d, int maxDepth) {
     }
 
     return false;
+}
+
+
+// Calculates whether the side to move has a forced checking mate threat within the configured depth.
+// Used by ChineseRule (Mate Threat Depth, with O(1) TT mate probe + iterative deepening + node cap)
+// and SkyRule / QiZheRule (always 1: 一步杀, without TT probe).
+bool Position::has_mate_threat(Depth d, int maxDepth, const TranspositionTable* tt) {
+
+    if (maxDepth <= 0)
+        return false;
+
+    if (d == -1)
+    {
+        StateInfo nullSt;
+        do_null_move(nullSt);
+
+        bool mateThreat = false;
+
+        // O(1) TT probe (passed only by ChineseRule): if main search already proved
+        // a forced mate from this null-moved position, report mate threat immediately
+        // (catches both checking mates and quiet/slow mates at zero search cost).
+        if (tt && tt->allocated())
+        {
+            auto [ttHit, ttData, _] = tt->probe(key());
+            if (ttHit && (ttData.bound & BOUND_LOWER) && ttData.depth > 0
+                && ttData.move != Move::none()
+                && ttData.value >= VALUE_MATE_IN_MAX_PLY && ttData.value <= VALUE_MATE)
+                mateThreat = true;
+        }
+
+        // Iterative deepening from depth 1..maxDepth under a tight node cap so 1-2 move
+        // mates return instantly and deep non-mate repetitions never stall search NPS.
+        if (!mateThreat)
+        {
+            // Fast pre-check: if the attacker has no legal checking move at all after the
+            // null move, no consecutive-check mate of any depth can exist.
+            bool hasCheck = false;
+            for (const auto& m : MoveList<ALL>(*this))
+                if (gives_check(m))
+                {
+                    hasCheck = true;
+                    break;
+                }
+
+            if (hasCheck)
+            {
+                int nodesLeft = (maxDepth <= 1) ? 256 : std::min(1024, 256 * maxDepth);
+                for (int iterDepth = 1; iterDepth <= maxDepth && nodesLeft > 0; ++iterDepth)
+                {
+                    if (has_mate_threat_dfs(0, iterDepth, nodesLeft))
+                    {
+                        mateThreat = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        undo_null_move();
+        return mateThreat;
+    }
+
+    int nodesLeft = (maxDepth <= 1) ? 256 : std::min(4096, 512 * maxDepth);
+    return has_mate_threat_dfs(d, maxDepth, nodesLeft);
 }
 
 
@@ -2914,7 +3333,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
 
 // Detects chases from state st - d to state st (SkyRule and QiZheRule use
 // detect_sky_cycle() instead).
-Value Position::detect_chases(int d, int ply) {
+Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
 
     using RR = RuleConfig::RepetitionRule;
 
@@ -3008,8 +3427,10 @@ Value Position::detect_chases(int d, int ply) {
                 continue;
             }
 
-            ChaseMap after = chased(mover);
-            bool     kill  = RuleConfig::mateThreatDepth > 0 && has_mate_threat();
+            ChaseMap after       = chased(mover);
+            bool     kill        = RuleConfig::mateThreatDepth > 0
+                                && has_mate_threat(-1, RuleConfig::mateThreatDepth, tt);
+            u16      afterSkewer = !kill ? chinese_check_skewer_victims(mover) : 0;
 
             step_back();
 
@@ -3027,6 +3448,12 @@ Value Position::detect_chases(int d, int ply) {
             for (int v = 0; v < 16; ++v)
                 if (fresh.victims[v])
                     freshVictims |= u16(1) << v;
+
+            if (!freshVictims && afterSkewer)
+            {
+                u16 beforeSkewer = chinese_check_skewer_victims(mover);
+                freshVictims |= (afterSkewer & ~beforeSkewer);
+            }
 
             if (!freshVictims)
                 hasIdle[mover] = true;  // 闲着
@@ -3150,7 +3577,7 @@ bool Position::idle_repetition() const {
     return false;
 }
 
-bool Position::rule_judge(Value& result, int ply) {
+bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) {
 
     using RR = RuleConfig::RepetitionRule;
     using DR = RuleConfig::DrawRule;
@@ -3231,7 +3658,7 @@ bool Position::rule_judge(Value& result, int ply) {
                             Position rollback;
                             memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
                             memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
-                            result = rollback.detect_chases(i, ply);
+                            result = rollback.detect_chases(i, ply, tt);
                         }
                     }
                     else if (checkUs && checkThem

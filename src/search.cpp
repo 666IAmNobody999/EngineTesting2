@@ -1076,7 +1076,7 @@ bool Search::Worker::iterative_deepening() {
                 StateInfo  st;
                 Value      result = VALUE_NONE;
                 rootPos.do_move(m, st);
-                const bool isRepDraw = rootPos.rule_judge(result, 1) && result == VALUE_DRAW;
+                const bool isRepDraw = rootPos.rule_judge(result, 1, &tt) && result == VALUE_DRAW;
                 rootPos.undo_move(m);
                 if (isRepDraw)
                 {
@@ -1114,7 +1114,7 @@ bool Search::Worker::iterative_deepening() {
 
                     rootPos.do_move(m, states[played]);
                     Value result = VALUE_NONE;
-                    if (rootPos.rule_judge(result, int(played + 1)) && result == VALUE_DRAW)
+                    if (rootPos.rule_judge(result, int(played + 1), &tt) && result == VALUE_DRAW)
                     {
                         repPly = int(played + 1);
                         ++played;
@@ -1199,7 +1199,7 @@ bool Search::Worker::iterative_deepening() {
                 StateInfo st;
                 Value     result = VALUE_NONE;
                 rootPos.do_move(m, st, &tt);
-                if (rootPos.rule_judge(result, 1) && result == VALUE_DRAW)
+                if (rootPos.rule_judge(result, 1, &tt) && result == VALUE_DRAW)
                     w = Attack::DrawPlayRepeatWeight;
                 rootPos.undo_move(m);
 
@@ -2085,7 +2085,7 @@ Value Search::Worker::search(
     {
         // Step 2. Check for aborted search or repetition
         Value result = VALUE_NONE;
-        if (pos.rule_judge(result, ss->ply))
+        if (pos.rule_judge(result, ss->ply, &tt))
         {
             if (result != VALUE_DRAW)
                 return attack_shape_win(result, pos, ss->ply);
@@ -3090,7 +3090,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 2. Check for repetition or maximum ply reached
     Value result = VALUE_NONE;
-    if (pos.rule_judge(result, ss->ply))
+    if (pos.rule_judge(result, ss->ply, &tt))
     {
         if (result == VALUE_DRAW && ss->ply == 1 && avoidRepetition && pos.idle_repetition())
             return Attack::AvoidRepetitionValue;
@@ -3915,7 +3915,7 @@ bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt, Position& po
     pos.do_move(pv[0], st, &tt);
 
     Value _;
-    if (!pos.rule_judge(_, 1))
+    if (!pos.rule_judge(_, 1, &tt))
     {
         auto [ttHit, ttData, ttWriter] = tt.probe(pos.key());
         if (ttHit && ttData.move && pos.legal(ttData.move))

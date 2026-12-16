@@ -325,7 +325,7 @@ class Position {
     // Other properties of the position
     Color side_to_move() const;
     int   game_ply() const;
-    bool  rule_judge(Value& result, int ply = 0);
+    bool  rule_judge(Value& result, int ply = 0, const TranspositionTable* tt = nullptr);
     bool  idle_repetition() const;
     int   rule60_count() const;
     // chased() returns a ChaseMap (victim, attacker) pair set so that the
@@ -333,7 +333,9 @@ class Position {
     // chasing the SAME victim across the repetition cycle. This is the core of
     // the "常捉无根子" detector shared by AsianRule, SkyRule and YiTianRule.
     ChaseMap chased(Color c);
-    bool  has_mate_threat(Depth d = -1, int maxDepth = RuleConfig::mateThreatDepth);
+    bool  has_mate_threat(Depth d = -1,
+                          int   maxDepth = RuleConfig::mateThreatDepth,
+                          const TranspositionTable* tt = nullptr);
     bool  mate_threat_without(Square s, int maxDepth = RuleConfig::mateThreatDepth) const;
     // SkyRule 计数器 (天天象棋): whether playing m here exceeds one of the mover's
     // per-side check / chase / alternation counters. Used only to filter root moves.
@@ -367,7 +369,8 @@ class Position {
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
     std::pair<Piece, int> do_move(Move m);
     void                  undo_move(Move m, Piece captured, int id = 0);
-    Value                 detect_chases(int d, int ply = 0);
+    Value                 detect_chases(int d, int ply = 0, const TranspositionTable* tt = nullptr);
+    bool                  has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft);
     void                  set_sky_info(int d);
     Value                 detect_sky_cycle(int d, int ply = 0);
     bool                  sky_chase_exceeded();
@@ -382,6 +385,12 @@ class Position {
     bool                  chase_legal(Move m, Bitboard b = 0) const;
     bool                  has_hidden_root(Move captureMove);
     bool                  hidden_root_check(Square targetSq, int balance, int depth, int maxChecks, int& nodesLeft);
+    bool                  has_forced_mate_in(int maxChecks, int& nodesLeft);
+    int                   chinese_see_on_square(Square sq, int balance, Color attackerColor, int depth, int& nodesLeft);
+    bool                  chinese_is_protected(Move captureMove);
+    bool                  chinese_capture_is_suicide(Move captureMove);
+    bool                  chinese_is_defensive_hold_chase(Square from, Square to, Color c);
+    u16                   chinese_check_skewer_victims(Color c);
     SkyChaseMap           sky_chased(Color c);
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
