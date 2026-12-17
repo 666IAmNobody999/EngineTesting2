@@ -413,6 +413,19 @@ bool Search::Worker::iterative_deepening() {
     avoidExchange          = false;
     avoidExchangeLockedOff = false;
 
+    // Avoid_Chasing: same auto-disable gate as Avoid_Exchange (BareKing,
+    // HumanLikeBareKing, ForcedDraw, IronPawn, DoubleIronSlider, and BestMove
+    // in detected engine match / league / Elo test environments).
+    avoidChasingOpt = bool(options["Avoid_Chasing"])
+                   && !Attack::bare_king(attackMode)
+                   && attackMode != AttackMode::FORCED_DRAW
+                   && attackMode != AttackMode::IRON_PAWN
+                   && options["Attack Mode"] != "DoubleIronSlider"
+                   && !(limits.engineMatch && attackMode == AttackMode::BEST_MOVE)
+                   && rootMajorOpp > 0;
+    avoidChasing          = false;
+    avoidChasingLockedOff = false;
+
     // Forced Draw picks, among several root moves, the one closest to a draw.
     if (attackMode == AttackMode::FORCED_DRAW)
         multiPV = std::max(multiPV, Attack::DrawMultiPV);
@@ -553,26 +566,43 @@ bool Search::Worker::iterative_deepening() {
           avoidRepetitionOpt
           && UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos) >= Attack::AvoidRepetitionCp;
 
-        // Avoid_Exchange: activate once an unshaped search reaches at least
-        // AvoidExchangeCp (+100 cp), matching Avoid_Repetition. Wait until
-        // depth 5 (or limits.depth if shallower) so depth-1 tactical noise
-        // does not trigger prematurely, and latch off if deeper search reveals
-        // a clear disadvantage (< -150 cp) to prevent oscillation.
+        // Avoid_Exchange: activate once a completed search of at least depth 5
+        // exceeds AvoidExchangeCp (> +100 cp), and latch off if deeper search
+        // drops below 0 cp to prevent oscillation.
         if (avoidExchangeOpt && !avoidExchangeLockedOff)
         {
-            const int minDepth = limits.depth ? std::min<int>(5, limits.depth) : 5;
+            const int minDepth = limits.depth ? std::min<int>(5, limits.depth - 1) : 5;
             const int bestCp   = UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos);
             if (!avoidExchange)
             {
-                if (rootDepth >= minDepth && bestCp >= Attack::AvoidExchangeCp)
+                if (rootDepth > minDepth && bestCp > Attack::AvoidExchangeCp)
                     avoidExchange = true;
             }
-            else if (bestCp < -150)
+            else if (bestCp < 0)
             {
                 avoidExchange          = false;
                 avoidExchangeLockedOff = true;
             }
             evalShaping = Attack::bare_king(attackMode) || avoidExchange;
+        }
+
+        // Avoid_Chasing: activate once a completed search of at least depth 5
+        // exceeds AvoidChasingCp (> +100 cp), and latch off if deeper search
+        // drops below 0 cp (matching Avoid_Exchange).
+        if (avoidChasingOpt && !avoidChasingLockedOff)
+        {
+            const int minDepth = limits.depth ? std::min<int>(5, limits.depth - 1) : 5;
+            const int bestCp   = UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos);
+            if (!avoidChasing)
+            {
+                if (rootDepth > minDepth && bestCp > Attack::AvoidChasingCp)
+                    avoidChasing = true;
+            }
+            else if (bestCp < 0)
+            {
+                avoidChasing          = false;
+                avoidChasingLockedOff = true;
+            }
         }
 
         usize pvFirst = 0;
@@ -1332,14 +1362,17 @@ bool Search::Worker::iterative_deepening() {
         const Value best = mate_score(rootMoves[0]);
         if (best != -VALUE_INFINITE && is_win(best))
         {
-            // HumanKiller: when a forced mate is found, intentionally miss it once
-            // by picking the first non-mate PV candidate that still holds a safe
-            // advantage (>= KillerMinSafeCp), then switch to full BestMove from
-            // the next move onward. If all searched PV lines (up to PV 6) are
-            // forced mates and mate has not yet been missed, pick the 6th PV line
-            // (staying in HumanKiller until a real miss occurs).
-            bool killerPickedMate = false;
-            if (options["Attack Mode"] == "HumanKiller" && !Attack::killerFull
+            // HumanKiller / HumanSweeper: when a forced mate is found, intentionally
+            // miss it once by picking the first non-mate PV candidate that still holds
+            // a safe advantage (>= KillerMinSafeCp), then switch to full BestMove
+            // (HumanKiller) or full BareKing (HumanSweeper) from the next move onward.
+            // If all searched PV lines (up to PV 6) are forced mates and mate has not
+            // yet been missed, pick the 6th PV line (staying in HumanLike until a real
+            // miss occurs).
+            bool       killerPickedMate = false;
+            const bool isHumanKiller    = (options["Attack Mode"] == "HumanKiller");
+            const bool isHumanSweeper   = (options["Attack Mode"] == "HumanSweeper");
+            if ((isHumanKiller || isHumanSweeper) && !Attack::killerFull
                 && !(mainThread && mainThread->ponder) && !limits.forceImproved)
             {
                 usize       chosen   = 0;
@@ -1376,9 +1409,10 @@ bool Search::Worker::iterative_deepening() {
                     lastMate           = 0;
                     Attack::killerFull = true;
                     killerMissedNow    = true;
-                    sync_cout << "info string HumanKiller: intentionally missed mate (chose PV "
-                              << (chosen + 1) << ", " << chosenCp
-                              << " cp), switched to BestMove mode" << sync_endl;
+                    sync_cout << "info string " << (isHumanSweeper ? "HumanSweeper" : "HumanKiller")
+                              << ": intentionally missed mate (chose PV " << (chosen + 1) << ", "
+                              << chosenCp << " cp), switched to "
+                              << (isHumanSweeper ? "BareKing" : "BestMove") << " mode" << sync_endl;
                 }
                 else if (allMates)
                 {
@@ -1404,9 +1438,9 @@ bool Search::Worker::iterative_deepening() {
                         uciPvSent = false;
                     }
                     killerPickedMate = true;
-                    sync_cout << "info string HumanKiller: all " << checkPV
-                              << " PVs are forced mates (chose PV " << (pick + 1) << ")"
-                              << sync_endl;
+                    sync_cout << "info string " << (isHumanSweeper ? "HumanSweeper" : "HumanKiller")
+                              << ": all " << checkPV << " PVs are forced mates (chose PV "
+                              << (pick + 1) << ")" << sync_endl;
                 }
             }
 
@@ -2434,6 +2468,12 @@ moves_loop:  // When in check, search starts here
     int  cnVsRDeferredIdx       = 0;
     bool searchingCnVsRDeferred = false;
 
+    // Avoid_Chasing: snapshot opponent major pieces already attacked by rootColor
+    // before trying moves at this node (zero cost when disabled).
+    const bool     trackChase = avoidChasing && us == rootColor;
+    const Bitboard oppMajorAttackedBefore =
+      trackChase ? major_attacked_bb(pos, rootColor) : Bitboard(0);
+
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
     while (true)
@@ -2686,6 +2726,37 @@ moves_loop:  // When in check, search starts here
         // Step 17. Make the move
         do_move(pos, move, st, givesCheck, capture, *ss);
 
+        // Avoid_Chasing: penalize non-capture moves by rootColor that newly attack
+        // opponent major pieces (rook, knight, cannon). Shift child search window
+        // by +chasePen so child TT entries remain unpolluted and exact.
+        Value chasePen = 0;
+        if (trackChase && !capture) [[unlikely]]
+        {
+            const Bitboard newlyChased =
+              major_attacked_bb(pos, rootColor) & ~oppMajorAttackedBefore;
+            if (newlyChased)
+            {
+                const int rawPen =
+                  int(Attack::AvoidChasingRook) * popcount(newlyChased & pos.pieces(~rootColor, ROOK))
+                  + int(Attack::AvoidChasingMinor)
+                      * popcount(newlyChased & pos.pieces(~rootColor, KNIGHT, CANNON));
+                chasePen = Value(std::min(rawPen, int(Attack::AvoidChasingMaxPenalty)));
+                if (alpha >= VALUE_MATE_IN_MAX_PLY - 1 - chasePen)
+                    chasePen = 0;
+            }
+        }
+        const Value cAlpha = (chasePen && !is_decisive(alpha))
+                               ? std::min<Value>(alpha + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
+                               : alpha;
+        const Value cBeta  = (chasePen && !is_decisive(beta))
+                               ? std::min<Value>(beta + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
+                               : beta;
+        auto apply_chase_penalty = [chasePen](Value v) -> Value {
+            return (chasePen && !is_decisive(v))
+                     ? std::max<Value>(v - chasePen, -VALUE_MATE_IN_MAX_PLY + 1)
+                     : v;
+        };
+
         // Add extension to new depth
         newDepth += extension;
 
@@ -2771,7 +2842,7 @@ moves_loop:  // When in check, search starts here
               std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
 
             ss->reduction = newDepth - d;
-            value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
+            value = apply_chase_penalty(-search<NonPV>(pos, ss + 1, -(cAlpha + 1), -cAlpha, d, true));
             ss->reduction = 0;
 
             // Do a full-depth search when reduced LMR search fails high
@@ -2786,7 +2857,8 @@ moves_loop:  // When in check, search starts here
                 newDepth += doDeeperSearch - doShallowerSearch;
 
                 if (newDepth > d)
-                    value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
+                    value = apply_chase_penalty(
+                      -search<NonPV>(pos, ss + 1, -(cAlpha + 1), -cAlpha, newDepth, !cutNode));
 
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1525);
@@ -2801,10 +2873,9 @@ moves_loop:  // When in check, search starts here
                 r += 980;
 
             // If expected reduction is high, we reduce search depth here
-            value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha,
-                                   ccVsCKey ? newDepth
-                                            : newDepth - (r > 3141) - (r > 4874 && newDepth > 2),
-                                   !cutNode);
+            value = apply_chase_penalty(-search<NonPV>(
+              pos, ss + 1, -(cAlpha + 1), -cAlpha,
+              ccVsCKey ? newDepth : newDepth - (r > 3141) - (r > 4874 && newDepth > 2), !cutNode));
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
@@ -2824,9 +2895,10 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
-            value = (ss->ply <= 2 && ccVsCKey)
-                    ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
-                    : -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
+            value = apply_chase_penalty(
+              (ss->ply <= 2 && ccVsCKey)
+                ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
+                : -search<PV>(pos, ss + 1, -cBeta, -cAlpha, newDepth, false));
         }
 
         // Step 21. Undo move
@@ -3332,6 +3404,21 @@ int Search::Worker::major_piece_weight(const Position& pos, Color c) {
          + int(Attack::AvoidExchangeMinor) * (pos.count<KNIGHT>(c) + pos.count<CANNON>(c));
 }
 
+// Bitboard of ~c's major pieces (rook, knight, cannon) currently attacked by
+// any non-king piece belonging to c.
+Bitboard Search::Worker::major_attacked_bb(const Position& pos, Color c) {
+    Bitboard       majors   = pos.pieces(~c, ROOK, KNIGHT, CANNON);
+    const Bitboard ourAtt   = pos.pieces(c) ^ pos.pieces(c, KING);
+    Bitboard       attacked = 0;
+    while (majors)
+    {
+        const Square s = pop_lsb(majors);
+        if (pos.attackers_to(s) & ourAtt)
+            attacked |= s;
+    }
+    return attacked;
+}
+
 // Avoid_Exchange: penalizes lines where both sides trade major pieces (rooks,
 // knights, cannons) relative to the root position. Free captures (ourLost == 0)
 // and forced recaptures of a piece already lost before the root (ourLost == 0)
@@ -3358,6 +3445,8 @@ AttackMode Search::Attack::parse(const OptionsMap& options) {
          : o == "HumanLike"         ? AttackMode::HUMAN_LIKE
          : o == "HumanLikeBareKing" ? AttackMode::HUMAN_LIKE_BARE_KING
          : o == "HumanKiller"       ? (killerFull ? AttackMode::BEST_MOVE
+                                                  : AttackMode::HUMAN_LIKE)
+         : o == "HumanSweeper"      ? (killerFull ? AttackMode::BARE_KING
                                                   : AttackMode::HUMAN_LIKE)
          : o == "ForcedDraw"        ? AttackMode::FORCED_DRAW
          : o == "IronPawn"          ? AttackMode::IRON_PAWN

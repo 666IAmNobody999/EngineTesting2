@@ -151,6 +151,8 @@ class Engine {
     bool      sixtyFastGame = false;  // 0-1 s per move, 1 min + 0 game or analysis
     int       gameLastPly  = -1;
     int       lastAvoidExchangeSig = -1;
+    int       lastAvoidChasingSide = -1;
+    bool      lastBareKing         = false;
 
     // Last position passed to set_position(), so toggling Attack Mode = IronPawn
     // mid-game immediately recomputes the iron pawn state without waiting for a new position.

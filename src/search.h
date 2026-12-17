@@ -259,6 +259,13 @@ constexpr int   AvoidExchangeCp         = 100;
 constexpr Value AvoidExchangeRook       = 480;  // ~115 cp per rook traded
 constexpr Value AvoidExchangeMinor      = 280;  // ~67 cp per knight/cannon traded
 constexpr Value AvoidExchangeMaxPenalty = 960;  // ~230 cp cap (safely below losing a piece)
+// Avoid_Chasing: applies only while at least this far ahead (cp), matching
+// Avoid_Exchange / Avoid_Repetition. Penalizes voluntary non-capture moves and
+// lines that newly attack opponent major pieces (rook, knight, cannon).
+constexpr int   AvoidChasingCp         = 100;
+constexpr Value AvoidChasingRook       = 260;  // ~62 cp per rook chased
+constexpr Value AvoidChasingMinor      = 180;  // ~43 cp per knight/cannon chased
+constexpr Value AvoidChasingMaxPenalty = 480;  // ~115 cp per-move cap (safely below losing a piece)
 // Which behaviours a mode switches on
 constexpr bool bare_king(AttackMode m) {
     return m == AttackMode::BARE_KING || m == AttackMode::HUMAN_LIKE_BARE_KING;
@@ -318,10 +325,11 @@ constexpr int DrawPlayRepeatWeight = 4;
 constexpr int DrawPlayCaptureWeight = 2;
 
 // Reads the "Attack Mode" combo option.
-// HumanKiller: pure Human-like until a forced mate is intentionally missed once
-// in this game (choosing the first non-mate PV candidate scoring >= KillerMinSafeCp),
-// then full BestMove (no PV6, time-based Original / ImprovedMultiPV2 /
-// ImprovedMultiPV3) until the next game.
+// HumanKiller / HumanSweeper: pure Human-like until a forced mate is
+// intentionally missed once in this game (choosing the first non-mate PV
+// candidate scoring >= KillerMinSafeCp), then full BestMove (HumanKiller) or
+// full BareKing (HumanSweeper) — no PV6, time-based Original / ImprovedMultiPV2
+// / ImprovedMultiPV3 — until the next game.
 inline std::atomic<bool> killerFull{false};
 constexpr int            KillerMinSafeCp = 150;  // minimum safe cp for intentional mate miss
 
@@ -639,15 +647,19 @@ class Worker {
     bool       avoidExchange = false;
     bool       avoidExchangeOpt = false;
     bool       avoidExchangeLockedOff = false;
+    bool       avoidChasing = false;
+    bool       avoidChasingOpt = false;
+    bool       avoidChasingLockedOff = false;
     int        rootMajorOur = 0;
     int        rootMajorOpp = 0;
     bool       evalShaping = false;  // Bare King or Avoid_Exchange reshapes the evaluation
 
-    // Bare King / Avoid_Exchange helpers.
-    Value      attack_shape_eval(Value v, const Position& pos) const;
-    Value      attack_shape_win(Value v, const Position& pos, int ply) const;
-    static int major_piece_weight(const Position& pos, Color c);
-    Value      avoid_exchange_eval(Value v, const Position& pos) const;
+    // Bare King / Avoid_Exchange / Avoid_Chasing helpers.
+    Value           attack_shape_eval(Value v, const Position& pos) const;
+    Value           attack_shape_win(Value v, const Position& pos, int ply) const;
+    static int      major_piece_weight(const Position& pos, Color c);
+    static Bitboard major_attacked_bb(const Position& pos, Color c);
+    Value           avoid_exchange_eval(Value v, const Position& pos) const;
     bool      seekMate     = false;
     bool      analysisMode = false;
     Value     rootDelta;
