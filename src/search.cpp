@@ -483,7 +483,6 @@ bool Search::Worker::iterative_deepening() {
         altScore[k] = -VALUE_INFINITE, altScoreDepth[k] = 0;
 
     int   searchAgainCounter = 0;
-    int   failHighRecovery   = 0;
     bool  uciPvSent          = false;
     usize prevLines          = 0;
 
@@ -687,14 +686,12 @@ bool Search::Worker::iterative_deepening() {
             // high/low, enlarge the window progressively.
             int  failedHighCnt = 0;
             bool hadFailHigh   = false;
-            if (!pvIdx)
-                failHighRecovery = std::max(0, failHighRecovery - 2);
             while (true)
             {
                 // Adjust the effective depth searched, but ensure at least one
                 // effective increment for every four searchAgain steps (see issue #2717).
-                Depth adjustedDepth = std::max(1, rootDepth - failedHighCnt - failHighRecovery
-                                                    - 3 * (searchAgainCounter + 1) / 4);
+                Depth adjustedDepth =
+                  std::max(1, rootDepth - failedHighCnt - 3 * (searchAgainCounter + 1) / 4);
                 // The second line of Improved MultiPV 2 never goes beyond the cap
                 if (altLine && pvIdx)
                     adjustedDepth = std::min(adjustedDepth, altCap);
@@ -765,10 +762,6 @@ bool Search::Worker::iterative_deepening() {
 
             if (altLine && pvIdx)
                 altNodes += nodes - lineStartNodes;
-
-            // Gradually increase depth after reduced depth search
-            if (failedHighCnt > 0 && !pvIdx)
-                failHighRecovery = (failedHighCnt + 1) / 2 + 2;
 
             if (threads.stop && pvIdx)
             {
