@@ -270,30 +270,25 @@ void ThreadPool::set(const NumaConfig&                           numaConfig,
     }
 }
 
-void ThreadPool::sync_core_pins() {
+bool ThreadPool::sync_core_pins() {
     if (threads.empty())
-        return;
+        return false;
 
     if (WinPerf::is_engine_match())
     {
-        if (corePinsApplied)
-        {
-            const auto allCpus = WinPerf::plan_all_logical_cpus(threads.size());
-            for (usize i = 0; i < allCpus.size() && i < threads.size(); ++i)
-            {
-                const int cpu = allCpus[i];
-                threads[i]->run_custom_job([cpu]() { WinPerf::pin_current_thread(cpu); });
-                threads[i]->wait_for_search_finished();
-            }
-            corePins.clear();
-            corePinsApplied = false;
-        }
-        allowCorePins = false;
-        return;
+        const bool hadPins = corePinsApplied;
+        corePins.clear();
+        corePinsApplied = false;
+        allowCorePins   = false;
+        // Return true when threads previously had SetThreadIdealProcessorEx
+        // hints applied so Engine::start_searching() can recreate fresh OS
+        // threads with default Windows scheduling (no residual ideal-processor
+        // hints), matching official Pikafish 100%.
+        return hadPins;
     }
 
     if (!allowCorePins || corePinsApplied)
-        return;
+        return false;
 
     corePins = WinPerf::plan_physical_core_pins(threads.size());
     for (usize i = 0; i < corePins.size() && i < threads.size(); ++i)
@@ -303,6 +298,7 @@ void ThreadPool::sync_core_pins() {
         threads[i]->wait_for_search_finished();
     }
     corePinsApplied = !corePins.empty();
+    return false;
 }
 
 

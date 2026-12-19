@@ -168,7 +168,7 @@ class ThreadPool {
     auto size() const noexcept { return threads.size(); }
     auto empty() const noexcept { return threads.empty(); }
 
-    void sync_core_pins();
+    bool sync_core_pins();
 
    private:
     StateListPtr                         setupStates;

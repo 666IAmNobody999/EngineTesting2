@@ -1012,7 +1012,14 @@ void Engine::go(Search::LimitsType& limits) {
 
     if (!limits.forceImproved)
         WinPerf::prepare_for_search();
-    threads.sync_core_pins();
+    if (threads.sync_core_pins())
+    {
+        // Recreate worker threads without SetThreadIdealProcessorEx hints so
+        // engine-match scheduling matches official Pikafish while keeping TT intact.
+        threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
+                    updateContext);
+        threads.ensure_network_replicated();
+    }
 
     choose_search_algorithm(limits);
     avoid_sixty_move_draw(limits);

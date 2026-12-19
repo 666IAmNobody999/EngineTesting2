@@ -1049,11 +1049,29 @@ bool is_system_dir_path(const std::wstring& pathLower) {
         || pathLower.find(L"\\windows\\syswow64\\") != std::wstring::npos;
 }
 
-void ensure_normal_priority_if_lowered() {
+void apply_engine_match_tuning() {
     HANDLE      proc = GetCurrentProcess();
     const DWORD pc   = GetPriorityClass(proc);
     if (pc == IDLE_PRIORITY_CLASS || pc == BELOW_NORMAL_PRIORITY_CLASS)
         SetPriorityClass(proc, NORMAL_PRIORITY_CLASS);
+
+    // Keep dynamic priority boost enabled (default Windows behavior).
+    BOOL boostDisabled = FALSE;
+    if (GetProcessPriorityBoost(proc, &boostDisabled) && boostDisabled)
+        SetProcessPriorityBoost(proc, FALSE);
+
+    // Stay out of Windows 11 EcoQoS / background power throttling and keep
+    // normal memory priority without raising CPU priority above Normal.
+    static auto setInfo = load<SetProcessInformationFn>(L"kernel32.dll", "SetProcessInformation");
+    if (setInfo)
+    {
+        ULONG mem = MemoryPriorityNormal;
+        setInfo(proc, ProcessMemoryPriority, &mem, sizeof(mem));
+
+        PowerThrottlingState pt{PowerThrottlingVersion,
+                                PowerThrottlingExecutionSpeed | PowerThrottlingIgnoreTimerRes, 0};
+        setInfo(proc, ProcessPowerThrottling, &pt, sizeof(pt));
+    }
 }
 
 bool detect_engine_match_snapshot() {
@@ -1169,7 +1187,7 @@ bool refresh_engine_match_mode() {
 
     if (engineMatchLatched.load(std::memory_order_relaxed))
     {
-        ensure_normal_priority_if_lowered();
+        apply_engine_match_tuning();
         return true;
     }
     return false;
@@ -1268,10 +1286,16 @@ std::vector<int> plan_all_logical_cpus(std::size_t threads) {
             procGroup = groups[0];
     }
 
-    std::vector<int> cpus;
+    struct CoreGroup {
+        int              efficiencyClass;
+        std::vector<int> logicalCpus;
+    };
+    std::vector<CoreGroup> cores;
     for (DWORD off = 0; off < len;)
     {
         auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (info->Size == 0)
+            break;
         off += info->Size;
         if (info->Relationship != RelationProcessorCore || info->Processor.GroupCount == 0)
             continue;
@@ -1280,14 +1304,34 @@ std::vector<int> plan_all_logical_cpus(std::size_t threads) {
         KAFFINITY             mask = ga.Mask;
         if (filter)
             mask = ga.Group == procGroup ? mask & KAFFINITY(procMask) : 0;
+        CoreGroup cg{int(info->Processor.EfficiencyClass), {}};
         for (int bit = 0; mask; ++bit, mask >>= 1)
             if (mask & 1)
-                cpus.push_back(int(ga.Group) * 64 + bit);
+                cg.logicalCpus.push_back(int(ga.Group) * 64 + bit);
+        if (!cg.logicalCpus.empty())
+            cores.push_back(std::move(cg));
     }
 
-    if (cpus.empty())
+    if (cores.empty())
         return {};
-    std::sort(cpus.begin(), cpus.end());
+
+    // Spread across distinct physical cores first (P-cores before E-cores),
+    // only assigning SMT siblings after every physical core has one thread.
+    std::stable_sort(cores.begin(), cores.end(), [](const CoreGroup& x, const CoreGroup& y) {
+        if (x.efficiencyClass != y.efficiencyClass)
+            return x.efficiencyClass > y.efficiencyClass;
+        return x.logicalCpus.front() < y.logicalCpus.front();
+    });
+
+    std::vector<int> cpus;
+    std::size_t      maxSiblings = 0;
+    for (const auto& cg : cores)
+        maxSiblings = std::max(maxSiblings, cg.logicalCpus.size());
+    for (std::size_t s = 0; s < maxSiblings; ++s)
+        for (const auto& cg : cores)
+            if (s < cg.logicalCpus.size())
+                cpus.push_back(cg.logicalCpus[s]);
+
     std::vector<int> result;
     result.reserve(threads);
     for (std::size_t i = 0; i < threads; ++i)
