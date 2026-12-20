@@ -29,6 +29,7 @@
 #include <filesystem>
 
 #include "../evaluate.h"
+#include "../license_guard.h"
 #include "../misc.h"
 #include "../position.h"
 #include "../types.h"
@@ -279,8 +280,20 @@ void Network::load_internal([[maybe_unused]] const fs::path& evalfilePath,
         if (evalfilePath != fs::path(net.name) || net.end <= net.begin)
             continue;
 
-        std::stringstream stream(decompress_nnue(net.begin, usize(net.end - net.begin)));
-        auto              description = load(stream);
+        std::vector<unsigned char> plainBuf;
+        if (!HuanShen::LicenseGuard::decrypt_embedded_nnue(
+              net.begin, usize(net.end - net.begin), plainBuf))
+            return;
+
+        std::stringstream stream(decompress_nnue(plainBuf.data(), plainBuf.size()));
+
+        // 立即清空堆上临时解密缓冲, 不在内存残留明文压缩权重
+        volatile unsigned char* wipe = plainBuf.data();
+        for (std::size_t i = 0; i < plainBuf.size(); ++i)
+            wipe[i] = 0;
+        plainBuf.clear();
+
+        auto description = load(stream);
 
         if (description.has_value())
         {

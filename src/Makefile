@@ -94,6 +94,11 @@ OBJS = $(notdir $(patsubst %.cpp,%.o,$(patsubst %.S,%.o,$(SRCS))))
 
 VPATH = $(shell find -L . \( -path './universal' -o -path './temp_builds' \) -prune -o -type d -print | tr '\n' ':')
 
+### Post-link integrity stamper & embedded NNUE encryptor
+HS_SEAL_SRC = ../tools/hs_seal.cpp
+HS_SEAL_BIN = ./hs_seal$(if $(filter Windows_NT,$(OS)),.exe,)
+HS_HOST_CXX = $(if $(filter mingw,$(comp)),g++,$(if $(filter armv7a-linux-androideabi16-clang aarch64-linux-android21-clang,$(comp)),g++,$(CXX)))
+
 ### ==========================================================================
 ### Section 2. High-level Configuration
 ### ==========================================================================
@@ -1220,6 +1225,12 @@ endif
 
 strip:
 	$(STRIP) --strip-all $(EXE)
+ifeq ($(UNIVERSAL_SLICE),)
+	@if [ -f "$(HS_SEAL_SRC)" ]; then \
+		$(HS_HOST_CXX) -O2 -std=c++17 "$(HS_SEAL_SRC)" -o "$(HS_SEAL_BIN)" && \
+		"$(HS_SEAL_BIN)" "$(EXE)"; \
+	fi
+endif
 
 install:
 	-mkdir -p -m 755 $(BINDIR)
@@ -1232,7 +1243,7 @@ clean: objclean profileclean universalclean
 
 # clean binaries and objects
 objclean:
-	@rm -f pikafish pikafish.exe $(shell find . -name '*.o') $(BUILD_SHA_FILE) $(BUILD_DATE_FILE) $(BUILD_DIFFINDEX_FILE)
+	@rm -f pikafish pikafish.exe hs_seal hs_seal.exe $(shell find . -name '*.o') $(BUILD_SHA_FILE) $(BUILD_DATE_FILE) $(BUILD_DIFFINDEX_FILE)
 
 # clean auxiliary profiling files
 profileclean:
@@ -1334,6 +1345,14 @@ config-sanity: net
 
 $(EXE): $(OBJS)
 	+$(CXX) -o $@ $(OBJS) $(LDFLAGS)
+ifeq ($(UNIVERSAL_SLICE),)
+ifeq ($(findstring HS_PGO_PROFILE_MAKE,$(EXTRACXXFLAGS)),)
+	@if [ -f "$(HS_SEAL_SRC)" ]; then \
+		$(HS_HOST_CXX) -O2 -std=c++17 "$(HS_SEAL_SRC)" -o "$(HS_SEAL_BIN)" && \
+		"$(HS_SEAL_BIN)" "$@"; \
+	fi
+endif
+endif
 
 %.o: %.S
 	$(strip $(CXX) $(CPPFLAGS) $(CXXFLAGS)) -c -o $@ $<
@@ -1552,6 +1571,10 @@ endif
 
 $(UNIVERSAL_EXE): $(UNIVERSAL_ENTRY_OBJ) $(ARCH_OBJS)
 	$(CXX) -o $@ $(UNIVERSAL_ENTRY_OBJ) $(ARCH_OBJS) $(UNIVERSAL_COMMON_OBJ) $(UNIVERSAL_FINAL_FLAGS) $(EXTRALDFLAGS)
+	@if [ -f "$(HS_SEAL_SRC)" ]; then \
+		$(HS_HOST_CXX) -O2 -std=c++17 "$(HS_SEAL_SRC)" -o "$(HS_SEAL_BIN)" && \
+		"$(HS_SEAL_BIN)" "$@"; \
+	fi
 	@echo "Universal binary built: $@"
 
 endif  # UNIVERSAL_BUILD

@@ -437,13 +437,6 @@ void ThreadPool::start_thinking(Position& pos, StateListPtr& states, Search::Lim
     if (!sixtyTiers.empty())
         rootMoves = sixtyTiers[0];
 
-    // 暗桩 1 (每步棋仅执行 1 次, 0 算速损耗): 若跳过外层授权验证, 根着法列表静默截断为 1 步
-    if (rootMoves.size() > 1 && !HuanShen::LicenseGuard::ok_secondary())
-    {
-        rootMoves.erase(rootMoves.begin() + 1, rootMoves.end());
-        sixtyTiers.clear();
-    }
-
     // After ownership transfer 'states' becomes empty, so if we stop the search
     // and call 'go' again without setting a new position states.get() == nullptr.
     assert(states.get() || setupStates.get());

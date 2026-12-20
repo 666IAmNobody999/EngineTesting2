@@ -14,6 +14,10 @@
     .section .rodata.pikafish_nets, "a", %progbits
 
     .balign 64
+    .space 40, 0
+    .quad 0x48534E4E55454247
+    .quad 0x7E3A91C45D20B8F6
+    .quad (pikafish_embedded_net_main_end - pikafish_embedded_net_main)
     .globl  pikafish_embedded_net_main
     .globl  pikafish_embedded_net_main_end
     .hidden pikafish_embedded_net_main
@@ -35,6 +39,10 @@ pikafish_embedded_net_main_end:
     .section .rdata$pikafish_nets, "dr"
 
     .balign 64
+    .space 40, 0
+    .quad 0x48534E4E55454247
+    .quad 0x7E3A91C45D20B8F6
+    .quad (NET_SYM(pikafish_embedded_net_main_end) - NET_SYM(pikafish_embedded_net_main))
     .globl  NET_SYM(pikafish_embedded_net_main)
     .globl  NET_SYM(pikafish_embedded_net_main_end)
 NET_SYM(pikafish_embedded_net_main):

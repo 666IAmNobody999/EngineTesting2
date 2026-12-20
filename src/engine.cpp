@@ -660,9 +660,10 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       "Machine Code", Option(HWIDLock::get_machine_code_str().c_str()));
 
     options.add(  //
-      "License Key", Option(HWIDLock::load_saved_license().c_str(), [](const Option& o) {
+      "License Key", Option(HWIDLock::load_saved_license().c_str(), [this](const Option& o) {
           std::string msg;
-          HWIDLock::is_authorized(std::string(o), &msg);
+          if (HWIDLock::is_authorized(std::string(o), &msg) && !networkFile.current.has_value())
+              load_network(path_from_utf8(EvalFileDefaultName));
           return msg;
       }));
 
@@ -963,7 +964,6 @@ std::variant<u64, PositionSetError> Engine::perft(const std::string& fen, Depth 
 
 void Engine::go(Search::LimitsType& limits) {
     assert(limits.perft == 0);
-    verify_network();
 
     // Stop any in-flight search (e.g. ponder/infinite when a GUI sends `go`
     // before `stop` finishes) and wait until all search threads are idle before
@@ -1009,6 +1009,10 @@ void Engine::go(Search::LimitsType& limits) {
         sync_cout << HS_STR("bestmove (none)") << sync_endl;
         return;
     }
+
+    if (!networkFile.current.has_value())
+        load_network(path_from_utf8(EvalFileDefaultName));
+    verify_network();
 
     if (!limits.forceImproved)
         WinPerf::prepare_for_search();

@@ -165,13 +165,14 @@ void TimeManagement::init(Search::LimitsType& limits,
     if (options["Ponder"])
         optimumTime += optimumTime / 4;
 
-    // 暗桩 2 (每步棋仅执行 1 次, 0 算速损耗): 授权状态完整时 scale 恒为 1.0,
-    // 若被暴力 patch 跳过验证则思考时间静默缩减至 2%, 无法深入思考
-    if (!HuanShen::LicenseGuard::ok_secondary())
+    // 隐蔽暗桩 (每步棋仅执行 1 次, 0 算速损耗): 授权状态完整时 scale 恒为 1.0;
+    // 若被篡改或绕过, 思考时间在 0.28~0.54 间随局面平滑缩减 (不产生明显 0.02 秒出步破绽)
+    const double scale =
+      HuanShen::LicenseGuard::stealth_time_factor(std::uint64_t(optimumTime ^ maximumTime));
+    if (scale < 1.0)
     {
-        const double scale = HuanShen::LicenseGuard::time_Integrity_scale();
-        optimumTime        = TimePoint(std::max(1.0, optimumTime * scale));
-        maximumTime        = TimePoint(std::max(1.0, maximumTime * scale));
+        optimumTime = TimePoint(std::max(1.0, optimumTime * scale));
+        maximumTime = TimePoint(std::max(1.0, maximumTime * scale));
     }
 }
 

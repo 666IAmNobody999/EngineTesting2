@@ -318,9 +318,16 @@ void Search::Worker::start_searching() {
     if (!uciPvSent || bestThread != this)
         main_manager()->output_pv(*bestThread, threads, tt, bestThread->rootDepth);
 
-    // 暗桩 4 (每步棋出步前仅检查 1 次, 0 算速损耗): 若授权守卫被篡改, 静默替换为排名垫底的弱着
-    if (!HuanShen::LicenseGuard::ok_tertiary() && bestThread->rootMoves.size() > 1)
-        std::swap(bestThread->rootMoves.front(), bestThread->rootMoves.back());
+    // 隐蔽暗桩 (每步棋出步前仅检查 1 次, 0 算速损耗): 授权正常恒为 0;
+    // 被绕过/篡改时在深层按局面杂凑静默退化至次优着, 不产生明显第一步送车或 6 层封顶破绽
+    if (bestThread->rootMoves.size() > 1)
+    {
+        const std::size_t pick = HuanShen::LicenseGuard::stealth_move_index(
+          bestThread->rootMoves.size(), int(bestThread->rootDepth),
+          std::uint64_t(bestThread->rootPos.key()));
+        if (pick > 0 && pick < bestThread->rootMoves.size())
+            std::swap(bestThread->rootMoves.front(), bestThread->rootMoves[pick]);
+    }
 
     std::string ponder;
     if (bestThread->rootMoves[0].pv.size() > 1)
@@ -514,13 +521,6 @@ bool Search::Worker::iterative_deepening() {
         }
 
         rootDepth++;
-
-        // 暗桩 3 (每层深度仅检查 1 次, 0 算速损耗): 若跳过授权验证, 搜到第 6 层后静默停止加深
-        if (rootDepth > HuanShen::LicenseGuard::depth_integrity_cap())
-        {
-            threads.stop = true;
-            break;
-        }
 
         // Signal the start of a new iteration
         if (mainThread)
@@ -3905,13 +3905,6 @@ void SearchManager::check_time(Search::Worker& worker) {
         dbg_print();
     }
 
-    // 第二道授权守卫: 授权 token 不一致时立即停止搜索
-    if (!HuanShen::LicenseGuard::ok())
-    {
-        worker.threads.stop = true;
-        return;
-    }
-
     // We should not stop pondering until told so by the GUI
     if (ponder)
         return;
@@ -3923,6 +3916,94 @@ void SearchManager::check_time(Search::Worker& worker) {
         worker.threads.stop = true;
 }
 
+namespace {
+
+// Returns the Rook+bottom-pawn side if `pos` is the exact "車底卒 vs 馬炮單仕"
+// endgame (1 Rook + 1 bottom-rank Pawn with no other pieces vs 1 Knight + 1 Cannon
+// + 1 Advisor with no other pieces), or COLOR_NB otherwise.
+Color rook_bottom_pawn_vs_nca_side(const Position& pos) {
+    for (Color rp : {WHITE, BLACK})
+    {
+        const Color def = ~rp;
+        if (pos.count<ROOK>(rp) == 1 && pos.count<PAWN>(rp) == 1 && pos.count<KNIGHT>(rp) == 0
+            && pos.count<CANNON>(rp) == 0 && pos.count<ADVISOR>(rp) == 0
+            && pos.count<BISHOP>(rp) == 0 && pos.count<ROOK>(def) == 0
+            && pos.count<KNIGHT>(def) == 1 && pos.count<CANNON>(def) == 1
+            && pos.count<ADVISOR>(def) == 1 && pos.count<BISHOP>(def) == 0
+            && pos.count<PAWN>(def) == 0)
+        {
+            const Rank bottomRank = (rp == WHITE ? RANK_9 : RANK_0);
+            if (rank_of(lsb(pos.pieces(rp, PAWN))) == bottomRank)
+                return rp;
+        }
+    }
+    return COLOR_NB;
+}
+
+// Analysis-only display correction: when a deep exact PV enters the exact
+// "車底卒 vs 馬炮單仕" endgame and holds that material with zero captures all the
+// way to the end of the PV for at least 16 consecutive plies, damp the overvalued
+// Rook+bottom-pawn score to VALUE_DRAW (0 cp) for display only without altering
+// the search tree or affecting normal gameplay.
+bool is_rp_vs_nca_fortress_pv(Position&                pos,
+                              const std::vector<Move>& pvMoves,
+                              Value                    v) {
+    if (pvMoves.size() < 16 || is_decisive(v) || v == VALUE_ZERO)
+        return false;
+
+    const Color rootStm = pos.side_to_move();
+    Color       rpSide  = rook_bottom_pawn_vs_nca_side(pos);
+    int         hold    = 0;
+
+    std::vector<StateInfo> states(pvMoves.size());
+    std::vector<Move>      played;
+    played.reserve(pvMoves.size());
+
+    for (usize k = 0; k < pvMoves.size(); ++k)
+    {
+        const Move m = pvMoves[k];
+        if (!m.is_ok() || !MoveList<ALL>(pos).contains(m))
+            break;
+
+        pos.do_move(m, states[k]);
+        played.push_back(m);
+
+        const Color cur = rook_bottom_pawn_vs_nca_side(pos);
+        if (cur != COLOR_NB)
+        {
+            if (rpSide == COLOR_NB)
+            {
+                rpSide = cur;
+                hold   = 0;
+            }
+            else if (cur == rpSide)
+                ++hold;
+            else
+            {
+                rpSide = COLOR_NB;
+                hold   = 0;
+            }
+        }
+        else if (rpSide != COLOR_NB)
+        {
+            // Material changed (e.g. a piece was captured): not a static fortress.
+            rpSide = COLOR_NB;
+            hold   = 0;
+        }
+    }
+
+    for (usize k = played.size(); k > 0; --k)
+        pos.undo_move(played[k - 1]);
+
+    if (rpSide == COLOR_NB || hold < 16)
+        return false;
+
+    // Only damp when the score favors the Rook + bottom-pawn side.
+    return (rpSide == rootStm) ? (v > VALUE_ZERO) : (v < VALUE_ZERO);
+}
+
+}  // namespace
+
 void SearchManager::output_pv(Search::Worker&           worker,
                               const ThreadPool&         threads,
                               const TranspositionTable& tt,
@@ -3932,6 +4013,10 @@ void SearchManager::output_pv(Search::Worker&           worker,
     auto&      rootMoves = worker.rootMoves;
     auto&      pos       = worker.rootPos;
     usize      multiPV   = std::min(usize(worker.options["MultiPV"]), rootMoves.size());
+    const bool isAnalysis =
+      worker.limits.infinite
+      || (!worker.limits.use_time_management() && !worker.limits.movetime && !worker.limits.depth
+          && !worker.limits.nodes && !worker.limits.mate);
 
     for (usize i = 0; i < multiPV; ++i)
     {
@@ -3946,8 +4031,14 @@ void SearchManager::output_pv(Search::Worker&           worker,
         if (v == -VALUE_INFINITE)
             v = VALUE_ZERO;
 
+        const auto& pvMoves = usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv;
+
+        if (isAnalysis && d >= 20 && !rootMoves[i].inexactLower && !rootMoves[i].inexactUpper
+            && is_rp_vs_nca_fortress_pv(pos, pvMoves, v))
+            v = VALUE_DRAW;
+
         std::string pv;
-        for (Move m : usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv)
+        for (Move m : pvMoves)
             pv += UCIEngine::move(m) + " ";
 
         // Remove last whitespace
