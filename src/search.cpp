@@ -2997,20 +2997,21 @@ moves_loop:  // When in check, search starts here
                 if (PvNode && !rootNode)
                     ss->pv->update(move, (ss + 1)->pv);
 
-                if (value >= beta)
+                if (value < beta)
+                {
+                    // Reduce other moves if we have found at least one score improvement
+                    if (depth > 3 && depth < 11 && !is_decisive(value))
+                        depth -= 3;
+
+                    assert(depth > 0);
+                    alpha = value;  // Update alpha here!
+                }
+                else
                 {
                     // (*Scaler) Infrequent and small updates scale well
                     ss->cutoffCnt += (extension < 2) || PvNode;
-                    assert(value >= beta);  // Fail high
-                    break;
+                    break;  // Fail high
                 }
-
-                // Reduce other moves if we have found at least one score improvement
-                if (depth > 3 && depth < 11 && !is_decisive(value))
-                    depth -= 3;
-
-                assert(depth > 0);
-                alpha = value;  // Update alpha! Always alpha < beta
             }
         }
 
@@ -3030,7 +3031,7 @@ moves_loop:  // When in check, search starts here
     assert(moveCount || !ss->inCheck || excludedMove || !MoveList<ALL>(pos).size());
 
     // Adjust best value for fail high cases
-    if (bestValue >= beta && !is_decisive(bestValue) && !is_decisive(alpha))
+    if (!is_decisive(bestValue) && bestValue > beta && !is_decisive(alpha))
         bestValue = (bestValue * depth + beta) / (depth + 1);
 
     // All legal moves have been searched: if there are no legal moves, it
@@ -3249,7 +3250,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             bestValue = (464 * bestValue + 560 * beta) / 1024;
 
             if (!ss->ttHit)
-                ttWriter.write(posKey, VALUE_NONE, false, BOUND_LOWER, DEPTH_UNSEARCHED,
+                ttWriter.write(posKey, VALUE_NONE, false, BOUND_NONE, DEPTH_UNSEARCHED,
                                Move::none(), unadjustedStaticEval, tt.generation());
             return bestValue;
         }

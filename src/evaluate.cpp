@@ -43,15 +43,17 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
                      Eval::NNUE::AccumulatorCaches& caches) {
 
     assert(!pos.checkers());
-    if (FortressConfig::active)
+    if (FortressConfig::active) [[unlikely]]
     {
         const Color    c    = FortressConfig::trappedColor;
         const Bitboard cage = FortressConfig::cageBB;
         if ((pos.pieces(~c, PAWN) & FortressConfig::barrierPawns) == FortressConfig::barrierPawns
+            && (pos.pieces(~c) & FortressConfig::barrierOpp) == FortressConfig::barrierOpp
             && popcount(pos.pieces(c, ROOK) & cage) == FortressConfig::trappedR
             && popcount(pos.pieces(c, KNIGHT) & cage) == FortressConfig::trappedN
             && popcount(pos.pieces(c, CANNON) & cage) == FortressConfig::trappedC
-            && popcount(pos.pieces(c, BISHOP) & cage) == FortressConfig::trappedB)
+            && popcount(pos.pieces(c, BISHOP) & cage) == FortressConfig::trappedB
+            && popcount(pos.pieces(c, PAWN) & cage) == FortressConfig::trappedP)
         {
             Position  cleanPos;
             StateInfo cleanSt;
