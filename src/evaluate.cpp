@@ -48,7 +48,8 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
         const Color    c    = FortressConfig::trappedColor;
         const Bitboard cage = FortressConfig::cageBB;
         if ((pos.pieces(~c, PAWN) & FortressConfig::barrierPawns) == FortressConfig::barrierPawns
-            && (pos.pieces(~c) & FortressConfig::barrierOpp) == FortressConfig::barrierOpp
+            && (pos.side_to_move() != c
+                || (pos.pieces(~c) & FortressConfig::barrierOpp) == FortressConfig::barrierOpp)
             && popcount(pos.pieces(c, ROOK) & cage) == FortressConfig::trappedR
             && popcount(pos.pieces(c, KNIGHT) & cage) == FortressConfig::trappedN
             && popcount(pos.pieces(c, CANNON) & cage) == FortressConfig::trappedC
@@ -58,9 +59,16 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
             Position  cleanPos;
             StateInfo cleanSt;
             pos.make_stripped_copy(pos.pieces(c) & cage, cleanPos, cleanSt);
-            thread_local Eval::NNUE::AccumulatorStack tmpAcc;
+            thread_local Eval::NNUE::AccumulatorStack  tmpAcc;
+            thread_local Eval::NNUE::AccumulatorCaches cleanCaches(network);
+            thread_local const Eval::NNUE::Network*    cachedNet = &network;
+            if (cachedNet != &network) [[unlikely]]
+            {
+                cleanCaches.clear(network);
+                cachedNet = &network;
+            }
             tmpAcc.reset();
-            Value nnue = network.evaluate(cleanPos, tmpAcc, caches);
+            Value nnue = network.evaluate(cleanPos, tmpAcc, cleanCaches);
             return scale_evaluation(nnue, cleanPos);
         }
     }
