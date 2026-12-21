@@ -746,18 +746,35 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
 
     if (full_scan)
     {
-        // 3. 硬件断点 (DR0-DR3) 与远端调试器检查
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (GetThreadContext(GetCurrentThread(), &ctx))
-        {
-            if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3)
-                anomaly |= (ctx.Dr0 ^ ctx.Dr1 ^ ctx.Dr2 ^ ctx.Dr3 ^ proc_entropy().nonce | 1ULL);
-        }
+        HMODULE hK32 = GetModuleHandleA(HS_STR("kernel32.dll").c_str());
 
-        BOOL remote = FALSE;
-        if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote)
-            anomaly |= 0x55AA'CC33ULL;
+        // 3. 动态解析硬件断点 (DR0-DR3) 与远端调试器检查 (不在静态 IAT 暴露反除错 API)
+        if (hK32)
+        {
+            using GetThreadCtxFn   = BOOL(WINAPI*)(HANDLE, LPCONTEXT);
+            using CheckRemoteDbgFn = BOOL(WINAPI*)(HANDLE, PBOOL);
+
+            if (auto pGetThreadCtx = reinterpret_cast<GetThreadCtxFn>(
+                  GetProcAddress(hK32, HS_STR("GetThreadContext").c_str())))
+            {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (pGetThreadCtx(GetCurrentThread(), &ctx))
+                {
+                    if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3)
+                        anomaly |=
+                          (ctx.Dr0 ^ ctx.Dr1 ^ ctx.Dr2 ^ ctx.Dr3 ^ proc_entropy().nonce | 1ULL);
+                }
+            }
+
+            if (auto pCheckRemoteDbg = reinterpret_cast<CheckRemoteDbgFn>(
+                  GetProcAddress(hK32, HS_STR("CheckRemoteDebuggerPresent").c_str())))
+            {
+                BOOL remote = FALSE;
+                if (pCheckRemoteDbg(GetCurrentProcess(), &remote) && remote)
+                    anomaly |= 0x55AA'CC33ULL;
+            }
+        }
 
         // 3b. 动态解析 ntdll!NtQueryInformationProcess 检查 ProcessDebugPort (7) / ProcessDebugObjectHandle (30)
         using NtQIPFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -809,7 +826,7 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
                   GetProcAddress(hAdvapi, HS_STR("RegOpenKeyExA").c_str())))
                 anomaly |= check_prologue_hook(pRegOpen);
         }
-        if (HMODULE hK32 = GetModuleHandleA(HS_STR("kernel32.dll").c_str()))
+        if (hK32)
         {
             if (auto pVolInfo = reinterpret_cast<const void*>(
                   GetProcAddress(hK32, HS_STR("GetVolumeInformationA").c_str())))
@@ -827,30 +844,47 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
             || GetModuleHandleA(HS_STR("frida-helper.dll").c_str()) != nullptr)
             anomaly |= 0xF1DA'0002ULL;
 
-        // 5. 枚举已加载模组名侦测任意更名/版本号的 frida / gum-js 动态库
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-        if (snap != INVALID_HANDLE_VALUE)
+        // 5. 动态解析枚举已加载模组名侦测任意更名/版本号的 frida / gum-js 动态库
+        if (hK32)
         {
-            const std::string pat1 = HS_STR("frida");
-            const std::string pat2 = HS_STR("gum-js");
-            MODULEENTRY32     me{};
-            me.dwSize = sizeof(me);
-            if (Module32First(snap, &me))
+            using CreateSnapFn = HANDLE(WINAPI*)(DWORD, DWORD);
+            using Module32Fn   = BOOL(WINAPI*)(HANDLE, LPMODULEENTRY32);
+
+            auto pCreateSnap = reinterpret_cast<CreateSnapFn>(
+              GetProcAddress(hK32, HS_STR("CreateToolhelp32Snapshot").c_str()));
+            auto pModFirst = reinterpret_cast<Module32Fn>(
+              GetProcAddress(hK32, HS_STR("Module32First").c_str()));
+            auto pModNext = reinterpret_cast<Module32Fn>(
+              GetProcAddress(hK32, HS_STR("Module32Next").c_str()));
+
+            if (pCreateSnap && pModFirst && pModNext)
             {
-                do
+                HANDLE snap = pCreateSnap(TH32CS_SNAPMODULE, GetCurrentProcessId());
+                if (snap != INVALID_HANDLE_VALUE)
                 {
-                    std::string modName(me.szModule);
-                    for (char& ch : modName)
-                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    if (modName.find(pat1) != std::string::npos
-                        || modName.find(pat2) != std::string::npos)
+                    const std::string pat1 = HS_STR("frida");
+                    const std::string pat2 = HS_STR("gum-js");
+                    MODULEENTRY32     me{};
+                    me.dwSize = sizeof(me);
+                    if (pModFirst(snap, &me))
                     {
-                        anomaly |= 0xF1DA'0004ULL;
-                        break;
+                        do
+                        {
+                            std::string modName(me.szModule);
+                            for (char& ch : modName)
+                                ch =
+                                  static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                            if (modName.find(pat1) != std::string::npos
+                                || modName.find(pat2) != std::string::npos)
+                            {
+                                anomaly |= 0xF1DA'0004ULL;
+                                break;
+                            }
+                        } while (pModNext(snap, &me));
                     }
-                } while (Module32Next(snap, &me));
+                    CloseHandle(snap);
+                }
             }
-            CloseHandle(snap);
         }
     }
 #elif defined(__linux__) && !defined(HS_NO_ANTIDEBUG)
