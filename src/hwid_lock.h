@@ -353,7 +353,7 @@ inline bool copy_to_windows_clipboard(const std::string& text) {
     return true;
 }
 
-inline void show_unauthorized_popup() {
+HS_NOINLINE inline void show_unauthorized_popup() {
     static bool popup_shown = false;
     if (popup_shown)
         return;
@@ -581,7 +581,7 @@ HS_ALWAYS_INLINE bool verify_cached(const std::string& key, std::string* msg) {
 
 HS_ALWAYS_INLINE bool is_authorized(const std::string& option_key  = "",
                                     std::string*       msg         = nullptr,
-                                    bool               allow_popup = true) {
+                                    bool               allow_popup = false) {
 #if defined(HS_PGO_PROFILE_MAKE)
     if (pgo_bench_active())
     {

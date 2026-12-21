@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <random>
 
 #if defined(_WIN32)
@@ -270,7 +271,7 @@ TextInfo compute_live_text_hash() {
             const std::uint8_t b = txtPtr[k];
             if (b != 0x00 && b != 0xCC && b != 0x90)
             {
-                h ^= 0xCAFE'BACE'DEAD'0001ULL;
+                h ^= splitmix64(proc_entropy().nonce ^ std::uint64_t(k) ^ std::uint64_t(b));
                 break;
             }
         }
@@ -314,35 +315,102 @@ TextInfo compute_live_text_hash() {
     return res;
 }
 
-// ---------- 内置寄存器式字节码虚拟机 (LicenseVM) ----------
-// 指令集:
-//   0x11 dst src   : r[dst] ^= r[src]
-//   0x22 dst src   : r[dst] += r[src]
-//   0x33 dst src   : r[dst] *= (r[src] | 1)
-//   0x44 dst imm8  : r[dst] = rotl64(r[dst], imm8 & 63)
-//   0x55 dst imm8  : r[dst] ^= (r[dst] >> (imm8 & 63))
-//   0x66 dst       : r[dst] = splitmix64(r[dst])
-//   0x77 dst imm8  : r[dst] ^= K_TABLE[imm8 & 7]
-//   0x88 dst src   : r[dst] = (r[dst] ^ r[src]) + K_TABLE[(dst + src) & 7]
-//   0xFF           : HALT, return r[0]
-constexpr std::uint64_t VM_KTABLE[8] = {
-  0x9E3779B97F4A7C15ULL, 0xBF58476D1CE4E5B9ULL, 0x94D049BB133111EBULL, 0xD6E8FEB86659FD93ULL,
-  0xA5CB9243F5E1C1EBULL, 0x517CC1B727220A95ULL, 0xC3A5C85C97CB3127ULL, 0xB492B66FBE98F273ULL
-};
+// ---------- 编译期随机化寄存器式字节码虚拟机 (LicenseVM v8) ----------
+// 每次编译依据 HS_VM_SEED (或 __DATE__/__TIME__) 重新生成 9 个互异 Opcode、
+// 3 组字节码流密钥/步长与 8 个 VM_KTABLE 常数, 杜绝静态固定指令集特徵。
+constexpr std::uint64_t vm_sm64(std::uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
-template<std::size_t N, std::uint8_t Key>
+constexpr std::uint64_t vm_hash_cstr(const char* s, std::uint64_t seed) {
+    std::uint64_t h = seed;
+    for (std::size_t i = 0; s[i] != '\0'; ++i)
+        h = vm_sm64(h ^ (std::uint64_t(static_cast<unsigned char>(s[i])) + i * 131ULL));
+    return h;
+}
+
+#if defined(HS_VM_SEED)
+constexpr std::uint64_t VM_BUILD_SEED =
+  vm_sm64(static_cast<std::uint64_t>(HS_VM_SEED) ^ vm_hash_cstr(__TIME__, 0x243F6A8885A308D3ULL));
+#else
+constexpr std::uint64_t VM_BUILD_SEED =
+  vm_hash_cstr(__TIME__, vm_hash_cstr(__DATE__, 0x243F6A8885A308D3ULL));
+#endif
+
+constexpr std::array<std::uint8_t, 9> make_vm_opcodes(std::uint64_t seed) {
+    std::array<std::uint8_t, 9> ops{};
+    std::uint64_t               st = vm_sm64(seed ^ 0x13198A2E03707344ULL);
+    for (std::size_t i = 0; i < 9; ++i)
+    {
+        std::uint8_t cand = 0;
+        for (int tries = 0; tries < 512; ++tries)
+        {
+            st   = vm_sm64(st + 0x9E3779B97F4A7C15ULL);
+            cand = static_cast<std::uint8_t>((st % 254ULL) + 1ULL);  // 0x01 .. 0xFE
+            bool dup = false;
+            for (std::size_t j = 0; j < i; ++j)
+            {
+                if (ops[j] == cand)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+                break;
+        }
+        ops[i] = cand;
+    }
+    return ops;
+}
+
+constexpr std::array<std::uint64_t, 8> make_vm_ktable(std::uint64_t seed) {
+    std::array<std::uint64_t, 8> tbl{};
+    std::uint64_t                st = vm_sm64(seed ^ 0xA4093822299F31D0ULL);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        st     = vm_sm64(st + (i + 1ULL) * 0x9E3779B97F4A7C15ULL);
+        tbl[i] = st | 1ULL;
+    }
+    return tbl;
+}
+
+constexpr auto VM_OPS    = make_vm_opcodes(VM_BUILD_SEED);
+constexpr auto VM_KTABLE = make_vm_ktable(VM_BUILD_SEED);
+
+constexpr std::uint8_t OP_XOR     = VM_OPS[0];
+constexpr std::uint8_t OP_ADD     = VM_OPS[1];
+constexpr std::uint8_t OP_MUL     = VM_OPS[2];
+constexpr std::uint8_t OP_ROTL    = VM_OPS[3];
+constexpr std::uint8_t OP_SHR_XOR = VM_OPS[4];
+constexpr std::uint8_t OP_MIX     = VM_OPS[5];
+constexpr std::uint8_t OP_K_XOR   = VM_OPS[6];
+constexpr std::uint8_t OP_MIX_ADD = VM_OPS[7];
+constexpr std::uint8_t OP_HALT    = VM_OPS[8];
+
+constexpr std::uint8_t VM_KEY_CH1  = static_cast<std::uint8_t>(vm_sm64(VM_BUILD_SEED ^ 11ULL) & 0xFFu);
+constexpr std::uint8_t VM_KEY_CH2  = static_cast<std::uint8_t>(vm_sm64(VM_BUILD_SEED ^ 29ULL) & 0xFFu);
+constexpr std::uint8_t VM_KEY_CH3  = static_cast<std::uint8_t>(vm_sm64(VM_BUILD_SEED ^ 47ULL) & 0xFFu);
+constexpr std::uint8_t VM_STEP_CH1 = static_cast<std::uint8_t>((vm_sm64(VM_BUILD_SEED ^ 61ULL) & 0xFEu) | 1u);
+constexpr std::uint8_t VM_STEP_CH2 = static_cast<std::uint8_t>((vm_sm64(VM_BUILD_SEED ^ 79ULL) & 0xFEu) | 1u);
+constexpr std::uint8_t VM_STEP_CH3 = static_cast<std::uint8_t>((vm_sm64(VM_BUILD_SEED ^ 97ULL) & 0xFEu) | 1u);
+
+template<std::size_t N, std::uint8_t Key, std::uint8_t Step>
 struct EncBytecode {
     std::array<std::uint8_t, N> code{};
 
     constexpr EncBytecode(const std::uint8_t (&raw)[N]) {
         for (std::size_t i = 0; i < N; ++i)
-            code[i] = std::uint8_t(raw[i] ^ std::uint8_t(Key + i * 53u));
+            code[i] = std::uint8_t(raw[i] ^ std::uint8_t(Key + i * Step));
     }
 };
 
 HS_NOINLINE std::uint64_t vm_execute(const std::uint8_t* enc_code,
                                      std::size_t         len,
                                      std::uint8_t        key,
+                                     std::uint8_t        step,
                                      const std::uint64_t init_regs[8]) {
     HS_ANTI_DISASM();
     std::uint64_t r[8];
@@ -353,7 +421,7 @@ HS_NOINLINE std::uint64_t vm_execute(const std::uint8_t* enc_code,
     auto                 rd = [&]() -> std::uint8_t {
         const std::size_t idx = pc;
         pc                    = idx + 1;
-        return std::uint8_t(enc_code[idx] ^ std::uint8_t(key + idx * 53u));
+        return std::uint8_t(enc_code[idx] ^ std::uint8_t(key + idx * step));
     };
 
     while (pc < len)
@@ -361,50 +429,50 @@ HS_NOINLINE std::uint64_t vm_execute(const std::uint8_t* enc_code,
         const std::uint8_t op = rd();
         switch (op)
         {
-            case 0x11 : {
+            case OP_XOR : {
                 const std::uint8_t d = rd() & 7u, s = rd() & 7u;
                 r[d] ^= r[s];
                 break;
             }
-            case 0x22 : {
+            case OP_ADD : {
                 const std::uint8_t d = rd() & 7u, s = rd() & 7u;
                 r[d] += r[s];
                 break;
             }
-            case 0x33 : {
+            case OP_MUL : {
                 const std::uint8_t d = rd() & 7u, s = rd() & 7u;
                 r[d] *= (r[s] | 1ULL);
                 break;
             }
-            case 0x44 : {
+            case OP_ROTL : {
                 const std::uint8_t d = rd() & 7u, sh = rd() & 63u;
                 r[d] = (sh == 0) ? r[d] : ((r[d] << sh) | (r[d] >> (64u - sh)));
                 break;
             }
-            case 0x55 : {
+            case OP_SHR_XOR : {
                 const std::uint8_t d = rd() & 7u, sh = rd() & 63u;
                 r[d] ^= (r[d] >> sh);
                 break;
             }
-            case 0x66 : {
+            case OP_MIX : {
                 const std::uint8_t d = rd() & 7u;
                 r[d]                 = splitmix64(r[d]);
                 break;
             }
-            case 0x77 : {
+            case OP_K_XOR : {
                 const std::uint8_t d = rd() & 7u, k = rd() & 7u;
                 r[d] ^= VM_KTABLE[k];
                 break;
             }
-            case 0x88 : {
+            case OP_MIX_ADD : {
                 const std::uint8_t d = rd() & 7u, s = rd() & 7u;
                 r[d] = (r[d] ^ r[s]) + VM_KTABLE[(d + s) & 7u];
                 break;
             }
-            case 0xFF :
+            case OP_HALT :
                 return r[0];
             default :
-                r[0] ^= 0xDEAD'BEEF'1337'C0DEULL;
+                r[0] ^= splitmix64(proc_entropy().nonce ^ std::uint64_t(op) ^ std::uint64_t(pc));
                 return r[0];
         }
     }
@@ -413,64 +481,95 @@ HS_NOINLINE std::uint64_t vm_execute(const std::uint8_t* enc_code,
 
 // 通道 1 加密字节码程序
 constexpr std::uint8_t RAW_CH1[] = {
-  0x77, 0, 0,        // r0 ^= K0
-  0x88, 0, 1,        // r0 = (r0 ^ r1) + K1
-  0x66, 0,           // r0 = mix(r0)
-  0x11, 0, 2,        // r0 ^= r2 (text_delta)
-  0x44, 0, 19,       // rotl 19
-  0x22, 0, 3,        // r0 += r3 (env_anomaly)
-  0x33, 0, 4,        // r0 *= (r4 | 1)
-  0x66, 0,           // r0 = mix(r0)
-  0x55, 0, 29,       // r0 ^= r0 >> 29
-  0xFF
+  OP_K_XOR,   0, 0,   // r0 ^= K0
+  OP_MIX_ADD, 0, 1,   // r0 = (r0 ^ r1) + K1
+  OP_MIX,     0,      // r0 = mix(r0)
+  OP_XOR,     0, 2,   // r0 ^= r2 (text_delta)
+  OP_ROTL,    0, 19,  // rotl 19
+  OP_ADD,     0, 3,   // r0 += r3 (env_anomaly)
+  OP_MUL,     0, 4,   // r0 *= (r4 | 1)
+  OP_MIX,     0,      // r0 = mix(r0)
+  OP_SHR_XOR, 0, 29,  // r0 ^= r0 >> 29
+  OP_HALT
 };
-constexpr EncBytecode<sizeof(RAW_CH1), 0x3Au> PROG_CH1(RAW_CH1);
+constexpr EncBytecode<sizeof(RAW_CH1), VM_KEY_CH1, VM_STEP_CH1> PROG_CH1(RAW_CH1);
 
 // 通道 2 加密字节码程序
 constexpr std::uint8_t RAW_CH2[] = {
-  0x77, 0, 3,        // r0 ^= K3
-  0x44, 0, 23,       // rotl 23
-  0x22, 0, 1,        // r0 += r1
-  0x66, 0,           // mix
-  0x88, 0, 2,        // fold text_delta
-  0x11, 0, 3,        // fold env_anomaly
-  0x77, 0, 6,        // r0 ^= K6
-  0x66, 0,           // mix
-  0xFF
+  OP_K_XOR,   0, 3,   // r0 ^= K3
+  OP_ROTL,    0, 23,  // rotl 23
+  OP_ADD,     0, 1,   // r0 += r1
+  OP_MIX,     0,      // mix
+  OP_MIX_ADD, 0, 2,   // fold text_delta
+  OP_XOR,     0, 3,   // fold env_anomaly
+  OP_K_XOR,   0, 6,   // r0 ^= K6
+  OP_MIX,     0,      // mix
+  OP_HALT
 };
-constexpr EncBytecode<sizeof(RAW_CH2), 0x91u> PROG_CH2(RAW_CH2);
+constexpr EncBytecode<sizeof(RAW_CH2), VM_KEY_CH2, VM_STEP_CH2> PROG_CH2(RAW_CH2);
 
 // 通道 3 加密字节码程序
 constexpr std::uint8_t RAW_CH3[] = {
-  0x88, 0, 4,        // r0 = (r0 ^ r4) + K4
-  0x66, 0,           // mix
-  0x11, 0, 1,        // r0 ^= r1
-  0x44, 0, 37,       // rotl 37
-  0x22, 0, 2,        // fold text_delta
-  0x88, 0, 3,        // fold env_anomaly
-  0x77, 0, 5,        // r0 ^= K5
-  0x66, 0,           // mix
-  0xFF
+  OP_MIX_ADD, 0, 4,   // r0 = (r0 ^ r4) + K4
+  OP_MIX,     0,      // mix
+  OP_XOR,     0, 1,   // r0 ^= r1
+  OP_ROTL,    0, 37,  // rotl 37
+  OP_ADD,     0, 2,   // fold text_delta
+  OP_MIX_ADD, 0, 3,   // fold env_anomaly
+  OP_K_XOR,   0, 5,   // r0 ^= K5
+  OP_MIX,     0,      // mix
+  OP_HALT
 };
-constexpr EncBytecode<sizeof(RAW_CH3), 0xC7u> PROG_CH3(RAW_CH3);
+constexpr EncBytecode<sizeof(RAW_CH3), VM_KEY_CH3, VM_STEP_CH3> PROG_CH3(RAW_CH3);
 
-// ---------- 受随机指针遮罩保护的堆会话 Vault (绝不在 .data 留明文全局对) ----------
+// ---------- 受随机指针遮罩 + 随机堆偏移 + 滚动槽位遮罩保护的会话 Vault ----------
 struct SessionVault {
-    std::atomic<std::uint64_t> active_seed{0};
-    std::atomic<std::uint64_t> tag1{0};
-    std::atomic<std::uint64_t> tag2{0};
-    std::atomic<std::uint64_t> tag3{0};
+    std::mutex                 mtx;
+    std::uint64_t              seed_mask{0};
+    std::uint64_t              enc_seed{0};
+    std::uint64_t              slot_mask[3]{0, 0, 0};
+    std::uint64_t              enc_tag[3]{0, 0, 0};
+    std::uint64_t              epoch{0};
     std::atomic<std::uint64_t> cached_text_hash{0};
-    std::atomic<std::uint64_t> cached_text_delta{0xDEAD'0001ULL};
+    std::atomic<std::uint64_t> cached_text_delta{0};
     std::atomic<std::uint32_t> check_counter{0};
 };
 
 std::atomic<std::uintptr_t> g_vault_enc{0};
 std::once_flag              g_vault_once;
 
+std::uint64_t next_vault_mask(std::uint64_t epoch, std::uint64_t salt) {
+    return splitmix64(proc_entropy().nonce ^ (epoch * 0x9E3779B97F4A7C15ULL) ^ salt);
+}
+
 SessionVault* get_vault() {
     std::call_once(g_vault_once, []() {
-        auto* v = new SessionVault();
+        // 在堆块头部加入每进程随机长度填充, 打散 SessionVault 在堆上的固定偏移
+        const std::size_t pad =
+          static_cast<std::size_t>((proc_entropy().nonce & 0x3F0u) + 32u);
+        constexpr std::size_t align = alignof(SessionVault);
+        auto* raw = new std::uint8_t[pad + sizeof(SessionVault) + align];
+        for (std::size_t i = 0; i < pad; ++i)
+            raw[i] = static_cast<std::uint8_t>(splitmix64(proc_entropy().nonce + i) & 0xFFu);
+
+        const std::uintptr_t base    = reinterpret_cast<std::uintptr_t>(raw + pad);
+        const std::uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
+        auto*                v       = new (reinterpret_cast<void*>(aligned)) SessionVault();
+
+        v->cached_text_delta.store(splitmix64(proc_entropy().nonce ^ 0x4C56'3801ULL) | 1ULL,
+                                   std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(v->mtx);
+            v->epoch     = 1;
+            v->seed_mask = next_vault_mask(v->epoch, 0x101ULL);
+            v->enc_seed  = v->seed_mask;  // active_seed == 0
+            for (int i = 0; i < 3; ++i)
+            {
+                v->slot_mask[i] = next_vault_mask(v->epoch, 0x200ULL + std::uint64_t(i));
+                v->enc_tag[i]   = next_vault_mask(v->epoch, 0x300ULL + std::uint64_t(i));
+            }
+        }
+
         // 初始化自身关键函式探针
         register_probe_fn(reinterpret_cast<const void*>(&vm_execute));
         register_probe_fn(reinterpret_cast<const void*>(&grant));
@@ -483,6 +582,25 @@ SessionVault* get_vault() {
     return reinterpret_cast<SessionVault*>(masked ^ proc_entropy().ptr_mask);
 }
 
+void rotate_vault_masks_locked(SessionVault* v) {
+    const std::uint64_t cur_seed = v->enc_seed ^ v->seed_mask;
+    std::uint64_t       cur_tags[3];
+    for (int i = 0; i < 3; ++i)
+        cur_tags[i] = v->enc_tag[i] ^ v->slot_mask[i];
+
+    ++v->epoch;
+    v->seed_mask = next_vault_mask(v->epoch, 0x101ULL);
+    v->enc_seed  = cur_seed ^ v->seed_mask;
+    for (int i = 0; i < 3; ++i)
+    {
+        v->slot_mask[i] = next_vault_mask(v->epoch, 0x200ULL + std::uint64_t(i));
+        v->enc_tag[i]   = cur_tags[i] ^ v->slot_mask[i];
+    }
+    volatile std::uint64_t* wipe = cur_tags;
+    for (int i = 0; i < 3; ++i)
+        wipe[i] = 0;
+}
+
 std::uint64_t eval_channel(int ch,
                            std::uint64_t seed,
                            std::uint64_t text_delta,
@@ -493,16 +611,42 @@ std::uint64_t eval_channel(int ch,
       splitmix64(nonce ^ (std::uint64_t(ch) * 0x9E3779B97F4A7C15ULL)),
       text_delta,
       env_anom,
-      seed + 0xA5A5'5A5A'1357'2468ULL,
+      seed + VM_KTABLE[ch & 7],
       0ULL,
       0ULL,
       0ULL
     };
     if (ch == 1)
-        return vm_execute(PROG_CH1.code.data(), PROG_CH1.code.size(), 0x3Au, regs);
+        return vm_execute(PROG_CH1.code.data(), PROG_CH1.code.size(), VM_KEY_CH1, VM_STEP_CH1, regs);
     if (ch == 2)
-        return vm_execute(PROG_CH2.code.data(), PROG_CH2.code.size(), 0x91u, regs);
-    return vm_execute(PROG_CH3.code.data(), PROG_CH3.code.size(), 0xC7u, regs);
+        return vm_execute(PROG_CH2.code.data(), PROG_CH2.code.size(), VM_KEY_CH2, VM_STEP_CH2, regs);
+    return vm_execute(PROG_CH3.code.data(), PROG_CH3.code.size(), VM_KEY_CH3, VM_STEP_CH3, regs);
+}
+
+// 解包单个槽位并与虚拟机输出比对, 仅在栈上短暂存在且立即抹除
+std::uint64_t eval_slot_delta(SessionVault* v,
+                              int           ch,
+                              std::uint64_t td,
+                              std::uint64_t ea,
+                              bool          rotate_after) {
+    std::uint64_t seed = 0;
+    std::uint64_t tag  = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        seed = v->enc_seed ^ v->seed_mask;
+        tag  = v->enc_tag[ch - 1] ^ v->slot_mask[ch - 1];
+        if (rotate_after)
+            rotate_vault_masks_locked(v);
+    }
+    if (seed == 0)
+        return splitmix64(proc_entropy().nonce ^ std::uint64_t(ch) * 0x517CC1B727220A95ULL) | 1ULL;
+    const std::uint64_t delta = tag ^ eval_channel(ch, seed, td, ea);
+    volatile std::uint64_t w1 = seed, w2 = tag;
+    w1 = 0;
+    w2 = 0;
+    (void) w1;
+    (void) w2;
+    return delta;
 }
 
 }  // namespace
@@ -527,13 +671,13 @@ std::uint64_t runtime_text_delta(bool force_full_rehash) {
     if (!is_binary_sealed())
         return 0;  // 未封印的本机开发 / PGO 训练版本不误杀
 
-    SessionVault* v = get_vault();
+    SessionVault* v      = get_vault();
     std::uint64_t cached = v->cached_text_hash.load(std::memory_order_relaxed);
     if (cached == 0 || force_full_rehash)
     {
         const TextInfo ti = compute_live_text_hash();
         if (!ti.ok)
-            return 0xBAD0'7E57'0000'0001ULL;
+            return splitmix64(proc_entropy().nonce ^ 0x7E57'0001ULL) | 1ULL;
         const std::uint64_t expected =
           read_seal_u64(&g_seal_block.expected_text_hash) ^ SEAL_HASH_OBF;
         const std::uint64_t delta = ti.hash ^ expected;
@@ -577,12 +721,55 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
         if (GetThreadContext(GetCurrentThread(), &ctx))
         {
             if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3)
-                anomaly |= (ctx.Dr0 ^ ctx.Dr1 ^ ctx.Dr2 ^ ctx.Dr3 ^ 0xDEAD'7788ULL);
+                anomaly |= (ctx.Dr0 ^ ctx.Dr1 ^ ctx.Dr2 ^ ctx.Dr3 ^ proc_entropy().nonce | 1ULL);
         }
 
         BOOL remote = FALSE;
         if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote)
             anomaly |= 0x55AA'CC33ULL;
+
+        // 3b. 动态解析 ntdll!NtQueryInformationProcess 检查 ProcessDebugPort (7) / ProcessDebugObjectHandle (30)
+        using NtQIPFn = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        HMODULE hNtdll = GetModuleHandleA(HS_STR("ntdll.dll").c_str());
+        if (hNtdll)
+        {
+            auto pNtQIP = reinterpret_cast<NtQIPFn>(
+              GetProcAddress(hNtdll, HS_STR("NtQueryInformationProcess").c_str()));
+            if (pNtQIP)
+            {
+                DWORD_PTR debugPort = 0;
+                if (pNtQIP(GetCurrentProcess(), 7u, &debugPort, sizeof(debugPort), nullptr) == 0
+                    && debugPort != 0)
+                    anomaly |= 0x62C4'1901ULL;
+
+                HANDLE debugObj = nullptr;
+                if (pNtQIP(GetCurrentProcess(), 30u, &debugObj, sizeof(debugObj), nullptr) == 0
+                    && debugObj != nullptr)
+                    anomaly |= 0x62C4'1902ULL;
+            }
+        }
+
+    #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        // 3c. 保守 RDTSC 单步除错时间异常侦测 (取 3 次最小周期, 避免系统抢占误判)
+        auto read_tsc = []() -> std::uint64_t {
+            std::uint32_t lo = 0, hi = 0;
+            __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+            return (std::uint64_t(hi) << 32) | std::uint64_t(lo);
+        };
+        std::uint64_t min_cycles = ~0ULL;
+        for (int trial = 0; trial < 3; ++trial)
+        {
+            const std::uint64_t t0 = read_tsc();
+            volatile std::uint64_t acc = proc_entropy().nonce ^ std::uint64_t(trial);
+            for (int k = 0; k < 8; ++k)
+                acc = (acc * 0x9E3779B97F4A7C15ULL) ^ (acc >> 29);
+            const std::uint64_t t1 = read_tsc();
+            if (t1 >= t0 && (t1 - t0) < min_cycles)
+                min_cycles = t1 - t0;
+        }
+        if (min_cycles != ~0ULL && min_cycles > 50'000'000ULL)
+            anomaly |= 0x62C4'1904ULL;
+    #endif
 
         // 4. 反 Frida 环境变量与常见注入模组检查 (全字串编译期加密)
         char envBuf[16]{};
@@ -678,61 +865,63 @@ HS_NOINLINE void grant(std::uint64_t seed,
     const std::uint64_t    poison =
       (cp == 0 && hp == 0) ? 0ULL : (splitmix64(cp ^ 0xA5A5A5A55A5A5A5AULL) ^ splitmix64(hp | 1ULL));
 
-    const std::uint64_t s = splitmix64(seed | 1ULL);
-    v->active_seed.store(s, std::memory_order_relaxed);
-    // 只有当 crypto_zero_proof == 0、hwid_zero_proof == 0、text_delta == 0 且 env_anom == 0 时,
-    // tag1/2/3 才会与无毒化预期值一致!
-    v->tag1.store(eval_channel(1, s, text_delta ^ poison, env_anom), std::memory_order_relaxed);
-    v->tag2.store(eval_channel(2, s, text_delta, env_anom ^ poison), std::memory_order_relaxed);
-    v->tag3.store(eval_channel(3, s, text_delta ^ poison, env_anom ^ poison),
-                  std::memory_order_relaxed);
+    const std::uint64_t s  = splitmix64(seed | 1ULL);
+    const std::uint64_t t1 = eval_channel(1, s, text_delta ^ poison, env_anom);
+    const std::uint64_t t2 = eval_channel(2, s, text_delta, env_anom ^ poison);
+    const std::uint64_t t3 = eval_channel(3, s, text_delta ^ poison, env_anom ^ poison);
+
+    std::lock_guard<std::mutex> lk(v->mtx);
+    ++v->epoch;
+    v->seed_mask    = next_vault_mask(v->epoch, 0x101ULL);
+    v->enc_seed     = s ^ v->seed_mask;
+    v->slot_mask[0] = next_vault_mask(v->epoch, 0x200ULL);
+    v->slot_mask[1] = next_vault_mask(v->epoch, 0x201ULL);
+    v->slot_mask[2] = next_vault_mask(v->epoch, 0x202ULL);
+    v->enc_tag[0]   = t1 ^ v->slot_mask[0];
+    v->enc_tag[1]   = t2 ^ v->slot_mask[1];
+    v->enc_tag[2]   = t3 ^ v->slot_mask[2];
 }
 
 HS_NOINLINE void revoke() {
     HS_ANTI_DISASM();
-    SessionVault* v = get_vault();
-    v->active_seed.store(0, std::memory_order_relaxed);
-    v->tag1.store(0x5BD1E9955BD1E995ULL, std::memory_order_relaxed);
-    v->tag2.store(0x1F83D9ABFB41BD6BULL, std::memory_order_relaxed);
-    v->tag3.store(0xBEEFDEADCAFEBABEULL, std::memory_order_relaxed);
+    SessionVault*               v = get_vault();
+    std::lock_guard<std::mutex> lk(v->mtx);
+    ++v->epoch;
+    const std::uint64_t ep = v->epoch;
+    v->seed_mask           = next_vault_mask(ep, 0x101ULL);
+    v->enc_seed            = v->seed_mask;  // active_seed == 0
+    for (int i = 0; i < 3; ++i)
+    {
+        v->slot_mask[i] = next_vault_mask(ep, 0x200ULL + std::uint64_t(i));
+        // 以每进程随机熵派生毒化槽位, 彻底消除旧版固定魔数
+        v->enc_tag[i]   = next_vault_mask(ep, 0x400ULL + std::uint64_t(i));
+    }
 }
 
 HS_NOINLINE bool ok() {
     HS_ANTI_DISASM();
-    SessionVault*       v = get_vault();
-    const std::uint64_t s = v->active_seed.load(std::memory_order_relaxed);
-    if (s == 0)
-        return false;
-    // 每 32 次检查重新完整杂凑一次 .text, 其余走极速快取 + 入口反 Hook 巡检
+    SessionVault*       v      = get_vault();
+    // 每 32 次检查重新完整杂凑一次 .text 并轮换 Vault 遮罩, 其余走极速快取 + 入口反 Hook 巡检
     const bool          rehash = ((v->check_counter.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u);
     const std::uint64_t td     = runtime_text_delta(rehash);
     const std::uint64_t ea     = runtime_env_anomaly(false);
-    return v->tag1.load(std::memory_order_relaxed) == eval_channel(1, s, td, ea) && td == 0
-        && ea == 0;
+    return eval_slot_delta(v, 1, td, ea, rehash) == 0 && td == 0 && ea == 0;
 }
 
 HS_NOINLINE bool ok_secondary() {
     HS_ANTI_DISASM();
-    SessionVault*       v = get_vault();
-    const std::uint64_t s = v->active_seed.load(std::memory_order_relaxed);
-    if (s == 0)
-        return false;
+    SessionVault*       v  = get_vault();
     const std::uint64_t td = runtime_text_delta(false);
     const std::uint64_t ea = runtime_env_anomaly(false);
-    return v->tag2.load(std::memory_order_relaxed) == eval_channel(2, s, td, ea) && td == 0
-        && ea == 0;
+    return eval_slot_delta(v, 2, td, ea, false) == 0 && td == 0 && ea == 0;
 }
 
 HS_NOINLINE bool ok_tertiary() {
     HS_ANTI_DISASM();
-    SessionVault*       v = get_vault();
-    const std::uint64_t s = v->active_seed.load(std::memory_order_relaxed);
-    if (s == 0)
-        return false;
+    SessionVault*       v  = get_vault();
     const std::uint64_t td = runtime_text_delta(false);
     const std::uint64_t ea = runtime_env_anomaly(false);
-    return v->tag3.load(std::memory_order_relaxed) == eval_channel(3, s, td, ea) && td == 0
-        && ea == 0;
+    return eval_slot_delta(v, 3, td, ea, false) == 0 && td == 0 && ea == 0;
 }
 
 double stealth_time_factor(std::uint64_t pos_key) {
@@ -773,27 +962,35 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
         return true;
     }
 
-    // 2. 已封印的正式发行版: 必须同时通过虚拟机三通道校验 + .text 全量自检 + 反 Frida 全量扫描
-    if (!ok() || !ok_secondary() || !ok_tertiary())
-        return false;
-
+    // 2. 已封印的正式发行版 (v8 数据流金钥绑定):
+    //    不再依赖单一 if (!ok()) 布尔跳转闸门, 而是直接将 LicenseVM 三通道差值、
+    //    .text 全量自检差值与反除错/反 Frida 异常值全数混入 256-bit NNUE 解密金钥。
+    //    合法未篡改时全部差值为 0, 解出的权重逐位完全一致;
+    //    任何绕过/补丁/除错均会导致金钥静默失真, 无法靠爆破单一条件跳转解密权重。
     const std::uint64_t text_delta = runtime_text_delta(true);
     const std::uint64_t env_anom   = runtime_env_anomaly(true);
-    if (text_delta != 0 || env_anom != 0)
-        return false;
 
-    SessionVault*       v         = get_vault();
+    SessionVault*       v          = get_vault();
+    const std::uint64_t d1         = eval_slot_delta(v, 1, text_delta, env_anom, true);
+    const std::uint64_t d2         = eval_slot_delta(v, 2, text_delta, env_anom, false);
+    const std::uint64_t d3         = eval_slot_delta(v, 3, text_delta, env_anom, false);
+    const std::uint64_t ch_deltas[3] = {d1, d2, d3};
+
     const std::uint64_t live_hash = v->cached_text_hash.load(std::memory_order_relaxed);
-    if (live_hash == 0)
-        return false;
+    const std::uint64_t hash_mix  = (live_hash == 0) ? (proc_entropy().nonce | 1ULL) : 0ULL;
+    const std::uint64_t vm_mix =
+      (d1 == 0 && d2 == 0 && d3 == 0)
+        ? 0ULL
+        : (splitmix64(d1 ^ 0x9E3779B97F4A7C15ULL) ^ splitmix64(d2 ^ 0xBF58476D1CE4E5B9ULL)
+           ^ splitmix64(d3 ^ 0x94D049BB133111EBULL));
 
-    // 利用执行期真实计算出的 live_hash 解开封印中的 256-bit 金钥;
-    // 若 .text 被改动 1 bit, live_hash 会不同, 解出的金钥将是纯乱码!
+    // 利用执行期真实计算出的 live_hash 与虚拟机通道差值解开封印中的 256-bit 金钥
     std::uint64_t key[4];
     for (std::size_t i = 0; i < 4; ++i)
     {
         const std::uint64_t masked = read_seal_u64(&g_seal_block.masked_net_key[i]);
-        key[i] = masked ^ seal_key_mask(live_hash, i) ^ text_delta ^ env_anom;
+        key[i] = masked ^ seal_key_mask(live_hash, i) ^ text_delta ^ env_anom
+               ^ ch_deltas[i % 3] ^ vm_mix ^ hash_mix;
     }
 
     out_plain.assign(enc_data, enc_data + enc_size);
@@ -810,6 +1007,14 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
       hs_hash_chunk(0x9E3779B97F4A7C15ULL, out_plain.data(),
                     std::min<std::size_t>(out_plain.size(), 65536)));
     if (expected_plain_hash != 0 && actual_plain_hash != expected_plain_hash)
+    {
+        volatile std::uint8_t* p = out_plain.data();
+        for (std::size_t i = 0; i < out_plain.size(); ++i)
+            p[i] = 0;
+        out_plain.clear();
+        return false;
+    }
+    if (live_hash == 0 || text_delta != 0 || env_anom != 0 || d1 != 0 || d2 != 0 || d3 != 0)
     {
         volatile std::uint8_t* p = out_plain.data();
         for (std::size_t i = 0; i < out_plain.size(); ++i)

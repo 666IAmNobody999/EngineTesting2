@@ -518,6 +518,15 @@ ifeq ($(yitian),yes)
 	CXXFLAGS += -DHS_YITIAN_EDITION=1
 endif
 
+# Per-build randomized LicenseVM opcode & bytecode seed (fresh per build, shared across sub-makes)
+ifeq ($(HS_VM_SEED),)
+	HS_VM_SEED := $(shell od -An -tx8 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+endif
+ifneq ($(HS_VM_SEED),)
+	export HS_VM_SEED
+	CXXFLAGS += -DHS_VM_SEED=0x$(HS_VM_SEED)ULL
+endif
+
 ifeq ($(COMP),)
 	COMP=gcc
 endif
