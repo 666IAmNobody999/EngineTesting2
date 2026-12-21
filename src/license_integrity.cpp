@@ -819,20 +819,10 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
             anomaly |= 0x62C4'1904ULL;
     #endif
 
-        // 4. 反 Frida 环境变量、常见注入模组与 HWID 关键系统 API 入口反 Hook 巡检 (全字串编译期加密)
-        if (HMODULE hAdvapi = GetModuleHandleA(HS_STR("advapi32.dll").c_str()))
-        {
-            if (auto pRegOpen = reinterpret_cast<const void*>(
-                  GetProcAddress(hAdvapi, HS_STR("RegOpenKeyExA").c_str())))
-                anomaly |= check_prologue_hook(pRegOpen);
-        }
-        if (hK32)
-        {
-            if (auto pVolInfo = reinterpret_cast<const void*>(
-                  GetProcAddress(hK32, HS_STR("GetVolumeInformationA").c_str())))
-                anomaly |= check_prologue_hook(pVolInfo);
-        }
-
+        // 4. 反 Frida 环境变量与常见注入模组巡检 (全字串编译期加密)
+        // 注: 不对 advapi32.dll / kernel32.dll 入口做 FF 25 / E9 字节检测,
+        // 因 Windows 10/11 的 API Set Forwarder Stub (转跳至 kernelbase.dll) 本身以 FF 25 开头,
+        // 会误杀正版 Windows 客户。
         char envBuf[16]{};
         if (GetEnvironmentVariableA(HS_STR("FRIDA_VERSION").c_str(), envBuf, sizeof(envBuf)) > 0
             || GetEnvironmentVariableA(HS_STR("FRIDA_SCRIPT").c_str(), envBuf, sizeof(envBuf)) > 0)
