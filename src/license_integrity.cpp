@@ -5,6 +5,7 @@
 */
 
 #include "license_guard.h"
+#include "license_pubkey.h"
 
 #include <algorithm>
 #include <atomic>
@@ -34,9 +35,9 @@ namespace HuanShen::LicenseGuard {
 
 namespace {
 
-constexpr std::uint64_t SEAL_MAGIC_0   = 0x4853'5345'414C'5637ULL;
+constexpr std::uint64_t SEAL_MAGIC_0   = 0xD48E'17A3'C952'F0B1ULL;
 constexpr std::uint64_t SEAL_MAGIC_1   = 0x9F1C'3E7A'5B2D'8041ULL;
-constexpr std::uint64_t HS_SEALED_FLAG = 0x5345'414C'4F4B'2121ULL;
+constexpr std::uint64_t HS_SEALED_FLAG = 0x8B63'E2D9'14A7'C5F3ULL;
 constexpr std::uint64_t SEAL_HASH_OBF  = 0xA5C3'91E7'4B28'D60FULL;
 
 // 位于 .data 段的二进制封印块 (由 tools/hs_seal.cpp 在链接后填充)
@@ -97,6 +98,19 @@ inline std::uint64_t hs_hash_chunk(std::uint64_t h, const std::uint8_t* data, st
         h  = h * K2 + 0x517CC1B727220A95ULL;
     }
     return h;
+}
+
+inline std::uint64_t fold_live_pubkey_hash(std::uint64_t h) {
+    volatile const std::uint8_t* a = HuanShen::License::PUBKEY_PART_A;
+    volatile const std::uint8_t* b = HuanShen::License::PUBKEY_PART_B;
+    std::uint8_t                 pk[32];
+    for (std::size_t i = 0; i < 32; ++i)
+        pk[i] = static_cast<std::uint8_t>(a[i] ^ b[i]);
+    const std::uint64_t out = hs_hash_chunk(h, pk, 32);
+    volatile std::uint8_t* wipe = pk;
+    for (std::size_t i = 0; i < 32; ++i)
+        wipe[i] = 0;
+    return out;
 }
 
 inline void hs_stream_xor(std::uint8_t* data, std::size_t len, const std::uint64_t key[4]) {
@@ -277,6 +291,8 @@ TextInfo compute_live_text_hash() {
         }
     }
 
+    h = fold_live_pubkey_hash(h);
+
     res.ok   = true;
     res.hash = splitmix64(h);
 #elif defined(__linux__)
@@ -300,6 +316,7 @@ TextInfo compute_live_text_hash() {
                   const auto* p = reinterpret_cast<const std::uint8_t*>(info->dlpi_addr + ph.p_vaddr);
                   std::uint64_t h = 0x14650FB0739D0383ULL ^ std::uint64_t(ph.p_filesz);
                   h               = hs_hash_chunk(h, p, std::size_t(ph.p_filesz));
+                  h               = fold_live_pubkey_hash(h);
                   c->ok           = true;
                   c->hash         = splitmix64(h);
                   return 1;

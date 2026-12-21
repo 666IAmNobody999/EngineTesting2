@@ -31,11 +31,13 @@
 #include <string>
 #include <vector>
 
+#include "../src/license_pubkey.h"
+
 namespace {
 
-constexpr std::uint64_t SEAL_MAGIC_0      = 0x4853'5345'414C'5637ULL;  // "HSSEALV7"
+constexpr std::uint64_t SEAL_MAGIC_0      = 0xD48E'17A3'C952'F0B1ULL;
 constexpr std::uint64_t SEAL_MAGIC_1      = 0x9F1C'3E7A'5B2D'8041ULL;
-constexpr std::uint64_t HS_SEALED_FLAG    = 0x5345'414C'4F4B'2121ULL;  // "SEALOK!!"
+constexpr std::uint64_t HS_SEALED_FLAG    = 0x8B63'E2D9'14A7'C5F3ULL;
 constexpr std::uint64_t SEAL_HASH_OBF     = 0xA5C3'91E7'4B28'D60FULL;
 
 constexpr std::uint64_t NNUE_HDR_MAGIC_0  = 0x4853'4E4E'5545'4247ULL;  // "HSNNUEBG"
@@ -103,6 +105,14 @@ inline std::uint64_t hs_hash_chunk(std::uint64_t h, const std::uint8_t* data, st
         h  = h * K2 + 0x517CC1B727220A95ULL;
     }
     return h;
+}
+
+inline std::uint64_t fold_pubkey_hash(std::uint64_t h) {
+    std::uint8_t pk[32];
+    for (std::size_t i = 0; i < 32; ++i)
+        pk[i] = static_cast<std::uint8_t>(HuanShen::License::PUBKEY_PART_A[i]
+                                          ^ HuanShen::License::PUBKEY_PART_B[i]);
+    return hs_hash_chunk(h, pk, 32);
 }
 
 inline void hs_stream_xor(std::uint8_t* data, std::size_t len, const std::uint64_t key[4]) {
@@ -279,6 +289,8 @@ TextHashResult hash_pe_text(const std::vector<std::uint8_t>& buf) {
         }
     }
 
+    h = fold_pubkey_hash(h);
+
     res.ok        = true;
     res.hash      = splitmix64(h);
     res.text_size = hashLen;
@@ -315,6 +327,7 @@ TextHashResult hash_elf_text(const std::vector<std::uint8_t>& buf) {
                 return res;
             std::uint64_t h = 0x14650FB0739D0383ULL ^ p_filesz;
             h               = hs_hash_chunk(h, buf.data() + p_off, std::size_t(p_filesz));
+            h               = fold_pubkey_hash(h);
             res.ok          = true;
             res.hash        = splitmix64(h);
             res.text_size   = p_filesz;

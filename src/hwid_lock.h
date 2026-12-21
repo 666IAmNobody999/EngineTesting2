@@ -498,7 +498,7 @@ HS_ALWAYS_INLINE bool verify_license_key(const std::string& raw_key,
 
     HS_ANTI_DISASM();
     License::Info info;
-    std::uint64_t crypto_proof = 0xDEAD'BEEF'CAFE'BABEULL;
+    std::uint64_t crypto_proof = 0x93A7'1C5D'4E82'6B0FULL;
     if (!License::verify_blob(blob, pk, info, &crypto_proof))
         return fail(HS_STR("授权码无效 (签名验证失败)!"));
 
@@ -507,22 +507,38 @@ HS_ALWAYS_INLINE bool verify_license_key(const std::string& raw_key,
     if (hwid_diff != 0)
         return fail(HS_STR("此授权码不是本机专用!"));
 
+    volatile uint64_t time_proof = 0;
     if (info.expire != License::PERMANENT)
     {
         const uint32_t today     = get_current_yyyymmdd();
         const int64_t  todayDays = yyyymmdd_to_days(today);
 
         if (todayDays + 2 < yyyymmdd_to_days(info.issue))
+        {
+            time_proof = time_proof | (uint64_t(today ^ info.issue) | 1ULL);
             return fail(HS_STR("系统日期早于授权签发日期, 请校正系统时间!"));
+        }
 
         const uint32_t seen = load_last_seen_date(hwid);
         if (seen && todayDays + 2 < yyyymmdd_to_days(seen))
+        {
+            time_proof = time_proof | (uint64_t(today ^ seen) | 2ULL);
             return fail(HS_STR("检测到系统时间被回调, 请校正系统时间!"));
+        }
         if (today > seen)
             store_last_seen_date(hwid, today);
 
         if (today > info.expire)
+        {
+            time_proof = time_proof | (uint64_t(today ^ info.expire) | 4ULL);
             return fail(HS_STR("授权已过期 (到期日: ") + std::to_string(info.expire) + ")!");
+        }
+
+        // 即使日期分支被强行跳过, 仍将到期/回拨差值直接混入虚拟机零证明
+        if (today > info.expire)
+            time_proof = time_proof | (uint64_t(today ^ info.expire) | 8ULL);
+        if (seen && todayDays + 2 < yyyymmdd_to_days(seen))
+            time_proof = time_proof | (uint64_t(today ^ seen) | 16ULL);
 
         if (status_msg)
             *status_msg = HS_STR("已授权 (有效至: ") + std::to_string(info.expire)
@@ -531,9 +547,9 @@ HS_ALWAYS_INLINE bool verify_license_key(const std::string& raw_key,
     else if (status_msg)
         *status_msg = HS_STR("已授权 (永久绑定本机, 序号: ") + std::to_string(info.serial) + ")";
 
-    // 将 Ed25519 差值、调试器/硬件断点毒化值与 HWID 差值一并传入暗桩守卫
+    // 将 Ed25519 差值、调试器/硬件断点毒化值、日期/回拨差值与 HWID 差值一并传入暗桩守卫
     volatile uint64_t sig_part = License::get_u64(blob.data() + License::PAYLOAD_BYTES);
-    LicenseGuard::grant(mix64(hwid ^ sig_part), crypto_proof ^ dbg_poison, hwid_diff);
+    LicenseGuard::grant(mix64(hwid ^ sig_part), crypto_proof ^ dbg_poison ^ time_proof, hwid_diff);
     return true;
 }
 
