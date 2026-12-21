@@ -104,29 +104,86 @@ HS_ALWAYS_INLINE uint64_t hash_string(const std::string& str) {
     return mix64(hash ^ HWID_SALT);
 }
 
+#if defined(_WIN32)
+template<typename F>
+inline F load_win_fn(const wchar_t* dll, const char* name) {
+    HMODULE mod = GetModuleHandleW(dll);
+    if (!mod)
+        mod = LoadLibraryW(dll);
+    F       fn   = nullptr;
+    FARPROC proc = mod ? GetProcAddress(mod, name) : nullptr;
+    if (proc)
+        std::memcpy(&fn, &proc, sizeof(fn));
+    return fn;
+}
+
+inline LSTATUS hs_reg_open_ex_a(HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions, REGSAM samDesired, PHKEY phkResult) {
+    using Fn = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, REGSAM, PHKEY);
+    const std::wstring dll = HS_WSTR(L"advapi32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("RegOpenKeyExA").c_str());
+    return fn ? fn(hKey, lpSubKey, ulOptions, samDesired, phkResult) : ERROR_PROC_NOT_FOUND;
+}
+
+inline LSTATUS hs_reg_query_val_ex_a(HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData) {
+    using Fn = LSTATUS(WINAPI*)(HKEY, LPCSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
+    const std::wstring dll = HS_WSTR(L"advapi32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("RegQueryValueExA").c_str());
+    return fn ? fn(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData) : ERROR_PROC_NOT_FOUND;
+}
+
+inline LSTATUS hs_reg_create_ex_a(HKEY hKey, LPCSTR lpSubKey, DWORD Reserved, LPSTR lpClass, DWORD dwOptions, REGSAM samDesired, LPSECURITY_ATTRIBUTES lpSecAttr, PHKEY phkResult, LPDWORD lpdwDisp) {
+    using Fn = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, LPSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY, LPDWORD);
+    const std::wstring dll = HS_WSTR(L"advapi32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("RegCreateKeyExA").c_str());
+    return fn ? fn(hKey, lpSubKey, Reserved, lpClass, dwOptions, samDesired, lpSecAttr, phkResult, lpdwDisp)
+              : ERROR_PROC_NOT_FOUND;
+}
+
+inline LSTATUS hs_reg_set_val_ex_a(HKEY hKey, LPCSTR lpValueName, DWORD Reserved, DWORD dwType, const BYTE* lpData, DWORD cbData) {
+    using Fn = LSTATUS(WINAPI*)(HKEY, LPCSTR, DWORD, DWORD, const BYTE*, DWORD);
+    const std::wstring dll = HS_WSTR(L"advapi32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("RegSetValueExA").c_str());
+    return fn ? fn(hKey, lpValueName, Reserved, dwType, lpData, cbData) : ERROR_PROC_NOT_FOUND;
+}
+
+inline LSTATUS hs_reg_close_key(HKEY hKey) {
+    using Fn = LSTATUS(WINAPI*)(HKEY);
+    const std::wstring dll = HS_WSTR(L"advapi32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("RegCloseKey").c_str());
+    return fn ? fn(hKey) : ERROR_PROC_NOT_FOUND;
+}
+
+inline BOOL hs_get_vol_info_a(LPCSTR lpRoot, LPSTR lpVolName, DWORD nVolNameSize, LPDWORD lpSerial, LPDWORD lpMaxComp, LPDWORD lpFlags, LPSTR lpFsName, DWORD nFsNameSize) {
+    using Fn = BOOL(WINAPI*)(LPCSTR, LPSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPSTR, DWORD);
+    const std::wstring dll = HS_WSTR(L"kernel32.dll");
+    auto               fn  = load_win_fn<Fn>(dll.c_str(), HS_STR("GetVolumeInformationA").c_str());
+    return fn ? fn(lpRoot, lpVolName, nVolNameSize, lpSerial, lpMaxComp, lpFlags, lpFsName, nFsNameSize) : FALSE;
+}
+#endif
+
 HS_ALWAYS_INLINE uint64_t get_machine_hwid() {
     std::string raw_info = HS_STR("HUANSHEN_HWID_V2_");
 
 #if defined(_WIN32)
     HKEY hKey;
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, HS_STR("SOFTWARE\\Microsoft\\Cryptography").c_str(), 0,
-                      KEY_READ | KEY_WOW64_64KEY, &hKey)
+    if (hs_reg_open_ex_a(HKEY_LOCAL_MACHINE, HS_STR("SOFTWARE\\Microsoft\\Cryptography").c_str(), 0,
+                         KEY_READ | KEY_WOW64_64KEY, &hKey)
         == ERROR_SUCCESS)
     {
         char  buf[256] = {0};
         DWORD bufSize  = sizeof(buf);
-        if (RegQueryValueExA(hKey, HS_STR("MachineGuid").c_str(), nullptr, nullptr,
-                             reinterpret_cast<LPBYTE>(buf), &bufSize)
+        if (hs_reg_query_val_ex_a(hKey, HS_STR("MachineGuid").c_str(), nullptr, nullptr,
+                                  reinterpret_cast<LPBYTE>(buf), &bufSize)
             == ERROR_SUCCESS)
         {
             raw_info += buf;
         }
-        RegCloseKey(hKey);
+        hs_reg_close_key(hKey);
     }
 
     DWORD serialNum = 0;
-    if (GetVolumeInformationA(HS_STR("C:\\").c_str(), nullptr, 0, &serialNum, nullptr, nullptr,
-                              nullptr, 0))
+    if (hs_get_vol_info_a(HS_STR("C:\\").c_str(), nullptr, 0, &serialNum, nullptr, nullptr,
+                          nullptr, 0))
     {
         raw_info += "_" + std::to_string(serialNum);
     }
@@ -230,18 +287,18 @@ inline std::string load_saved_license() {
 #if defined(_WIN32)
     HKEY              hKey;
     const std::string subkey = HS_STR("Software\\HuanShenEngine\\Auth");
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS)
+    if (hs_reg_open_ex_a(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS)
     {
         char  buf[512] = {0};
         DWORD size     = sizeof(buf) - 1;
-        if (RegQueryValueExA(hKey, HS_STR("LicenseKey").c_str(), nullptr, nullptr,
-                             reinterpret_cast<LPBYTE>(buf), &size)
+        if (hs_reg_query_val_ex_a(hKey, HS_STR("LicenseKey").c_str(), nullptr, nullptr,
+                                  reinterpret_cast<LPBYTE>(buf), &size)
             == ERROR_SUCCESS)
         {
-            RegCloseKey(hKey);
+            hs_reg_close_key(hKey);
             return std::string(buf);
         }
-        RegCloseKey(hKey);
+        hs_reg_close_key(hKey);
     }
 #endif
 
@@ -263,14 +320,14 @@ inline void save_license_key(const std::string& key_str) {
 #if defined(_WIN32)
     HKEY              hKey;
     const std::string subkey = HS_STR("Software\\HuanShenEngine\\Auth");
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey,
-                        nullptr)
+    if (hs_reg_create_ex_a(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &hKey,
+                           nullptr)
         == ERROR_SUCCESS)
     {
-        RegSetValueExA(hKey, HS_STR("LicenseKey").c_str(), 0, REG_SZ,
-                       reinterpret_cast<const BYTE*>(key_str.c_str()),
-                       static_cast<DWORD>(key_str.size() + 1));
-        RegCloseKey(hKey);
+        hs_reg_set_val_ex_a(hKey, HS_STR("LicenseKey").c_str(), 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(key_str.c_str()),
+                            static_cast<DWORD>(key_str.size() + 1));
+        hs_reg_close_key(hKey);
     }
 #endif
 }
@@ -296,18 +353,6 @@ inline void write_machine_code_file() {
 }
 
 #if defined(_WIN32)
-template<typename F>
-inline F load_win_fn(const wchar_t* dll, const char* name) {
-    HMODULE mod = GetModuleHandleW(dll);
-    if (!mod)
-        mod = LoadLibraryW(dll);
-    F       fn   = nullptr;
-    FARPROC proc = mod ? GetProcAddress(mod, name) : nullptr;
-    if (proc)
-        std::memcpy(&fn, &proc, sizeof(fn));
-    return fn;
-}
-
 inline bool copy_to_windows_clipboard(const std::string& text) {
     using OpenClipboardFn    = BOOL(WINAPI*)(HWND);
     using EmptyClipboardFn   = BOOL(WINAPI*)();
@@ -418,16 +463,16 @@ HS_ALWAYS_INLINE uint32_t load_last_seen_date(uint64_t hwid) {
     bool     found     = false;
 #if defined(_WIN32)
     HKEY hKey;
-    if (RegOpenKeyExA(HKEY_CURRENT_USER, HS_STR("Software\\HuanShenEngine\\Auth").c_str(), 0,
-                      KEY_READ, &hKey)
+    if (hs_reg_open_ex_a(HKEY_CURRENT_USER, HS_STR("Software\\HuanShenEngine\\Auth").c_str(), 0,
+                         KEY_READ, &hKey)
         == ERROR_SUCCESS)
     {
         DWORD size = sizeof(stored);
-        found      = RegQueryValueExA(hKey, HS_STR("Seen").c_str(), nullptr, nullptr,
-                                      reinterpret_cast<LPBYTE>(stored), &size)
+        found      = hs_reg_query_val_ex_a(hKey, HS_STR("Seen").c_str(), nullptr, nullptr,
+                                           reinterpret_cast<LPBYTE>(stored), &size)
                     == ERROR_SUCCESS
                 && size == sizeof(stored);
-        RegCloseKey(hKey);
+        hs_reg_close_key(hKey);
     }
 #else
     std::ifstream in(get_exe_dir() / HS_STR(".hs_seen"), std::ios::binary);
@@ -445,13 +490,13 @@ HS_ALWAYS_INLINE void store_last_seen_date(uint64_t hwid, uint32_t date) {
     uint32_t stored[2] = {date ^ seen_mask(hwid), uint32_t(mix64(uint64_t(date) ^ hwid))};
 #if defined(_WIN32)
     HKEY hKey;
-    if (RegCreateKeyExA(HKEY_CURRENT_USER, HS_STR("Software\\HuanShenEngine\\Auth").c_str(), 0,
-                        nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr)
+    if (hs_reg_create_ex_a(HKEY_CURRENT_USER, HS_STR("Software\\HuanShenEngine\\Auth").c_str(), 0,
+                           nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr)
         == ERROR_SUCCESS)
     {
-        RegSetValueExA(hKey, HS_STR("Seen").c_str(), 0, REG_BINARY,
-                       reinterpret_cast<const BYTE*>(stored), sizeof(stored));
-        RegCloseKey(hKey);
+        hs_reg_set_val_ex_a(hKey, HS_STR("Seen").c_str(), 0, REG_BINARY,
+                            reinterpret_cast<const BYTE*>(stored), sizeof(stored));
+        hs_reg_close_key(hKey);
     }
 #else
     std::ofstream out(get_exe_dir() / HS_STR(".hs_seen"), std::ios::binary | std::ios::trunc);
