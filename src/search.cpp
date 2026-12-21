@@ -50,9 +50,23 @@
 
 namespace Stockfish {
 
-inline int lmr_divisor(int depth) {
-    int d = std::min(depth, 16);
-    return 3000 + 7 * (d - 8) * (d - 8);
+inline int lmr_history(int history, int depth) {
+    // The weighted sum of four i16 histories has magnitude below 2^18.
+    // Rounding the reciprocal up adds less than 2^-14 to the quotient
+    // magnitude, less than one remainder unit for any divisor below 2^14.
+    constexpr i64         Scale       = i64(1) << 32;
+    static constexpr auto Multipliers = [] {
+        std::array<int, 17> table{};
+        for (int d = 0; d <= 16; ++d)
+        {
+            const int divisor = 3000 + 7 * (d - 8) * (d - 8);
+            assert(divisor > 1 && divisor < (1 << 14));
+            table[d] = int((Scale + divisor - 1) / divisor);
+        }
+        return table;
+    }();
+    assert(depth > 0 && std::abs(history) < (1 << 18));
+    return int(i64(history) * Multipliers[std::min(depth, 16)] / Scale);
 }
 
 using namespace Search;
@@ -2619,7 +2633,7 @@ moves_loop:  // When in check, search starts here
                 history += 74 * mainHistory[us][move.raw()] / 32;
 
                 // (*Scaler): Generally, lower divisors scale well
-                lmrDepth += history / lmr_divisor(depth);
+                lmrDepth += lmr_history(history, depth);
 
                 Value futilityValue =
                   ss->staticEval + 132 * lmrDepth + 107 * (ss->staticEval > alpha) + 313;
@@ -3373,7 +3387,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 }
 
 int Search::Worker::reduction(bool i, Depth d, int mn, int delta) const {
-    int reductionScale = reductions[d] * reductions[mn];
+    const unsigned reductionScale = reductions[d] * reductions[mn];
     return reductionScale - delta * 1128 / rootDelta + !i * reductionScale * 165 / 512 + 1931;
 }
 
@@ -4006,6 +4020,17 @@ bool is_rp_vs_nca_fortress_pv(Position&                pos,
 }
 
 }  // namespace
+
+void SearchManager::clear() {
+    // These two affect the time taken on the first move of a game:
+    bestPreviousAverageScore = VALUE_INFINITE;
+    previousTimeReduction    = 0.85;
+
+    callsCnt           = 0;
+    bestPreviousScore  = VALUE_INFINITE;
+    originalTimeAdjust = -1;
+    tm.clear();
+}
 
 void SearchManager::output_pv(Search::Worker&           worker,
                               const ThreadPool&         threads,
