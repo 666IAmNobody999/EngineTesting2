@@ -676,17 +676,31 @@ void register_probe_fn(const void* fn_ptr) {
         g_probes[idx].store(fn_ptr, std::memory_order_release);
 }
 
+#if defined(NNUE_EMBEDDING) && !defined(HS_PGO_PROFILE_MAKE) && (defined(_WIN32) || defined(__linux__))
+    #define HS_MANDATORY_SEAL 1
+#endif
+
 bool is_binary_sealed() {
+#if defined(HS_MANDATORY_SEAL)
+    return true;
+#else
     return read_seal_u64(&g_seal_block.sealed_flag) == HS_SEALED_FLAG;
+#endif
 }
 
 bool is_embedded_net_encrypted() {
+#if defined(HS_MANDATORY_SEAL)
+    return true;
+#else
     return is_binary_sealed() && read_seal_u64(&g_seal_block.net_encrypted) == 1ULL;
+#endif
 }
 
 std::uint64_t runtime_text_delta(bool force_full_rehash) {
+#if !defined(HS_MANDATORY_SEAL)
     if (!is_binary_sealed())
         return 0;  // 未封印的本机开发 / PGO 训练版本不误杀
+#endif
 
     SessionVault* v      = get_vault();
     std::uint64_t cached = v->cached_text_hash.load(std::memory_order_relaxed);
@@ -788,7 +802,20 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
             anomaly |= 0x62C4'1904ULL;
     #endif
 
-        // 4. 反 Frida 环境变量与常见注入模组检查 (全字串编译期加密)
+        // 4. 反 Frida 环境变量、常见注入模组与 HWID 关键系统 API 入口反 Hook 巡检 (全字串编译期加密)
+        if (HMODULE hAdvapi = GetModuleHandleA(HS_STR("advapi32.dll").c_str()))
+        {
+            if (auto pRegOpen = reinterpret_cast<const void*>(
+                  GetProcAddress(hAdvapi, HS_STR("RegOpenKeyExA").c_str())))
+                anomaly |= check_prologue_hook(pRegOpen);
+        }
+        if (HMODULE hK32 = GetModuleHandleA(HS_STR("kernel32.dll").c_str()))
+        {
+            if (auto pVolInfo = reinterpret_cast<const void*>(
+                  GetProcAddress(hK32, HS_STR("GetVolumeInformationA").c_str())))
+                anomaly |= check_prologue_hook(pVolInfo);
+        }
+
         char envBuf[16]{};
         if (GetEnvironmentVariableA(HS_STR("FRIDA_VERSION").c_str(), envBuf, sizeof(envBuf)) > 0
             || GetEnvironmentVariableA(HS_STR("FRIDA_SCRIPT").c_str(), envBuf, sizeof(envBuf)) > 0)
@@ -942,25 +969,34 @@ HS_NOINLINE bool ok_tertiary() {
 }
 
 double stealth_time_factor(std::uint64_t pos_key) {
-    if (ok_secondary())
-        return 1.0;
-    // 隐蔽暗桩: 绝不用明显的 0.02 秒秒出步, 而是在 0.28 ~ 0.54 间随局面平滑波动
-    const std::uint64_t h = splitmix64(pos_key ^ proc_entropy().nonce);
-    return 0.28 + double(h % 27ULL) * 0.01;
+    SessionVault*       v    = get_vault();
+    const std::uint64_t td   = runtime_text_delta(false);
+    const std::uint64_t ea   = runtime_env_anomaly(false);
+    const std::uint64_t diff = eval_slot_delta(v, 2, td, ea, false) | td | ea;
+    // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 1.0);
+    // diff != 0 时 nz == 1 (在 0.28 ~ 0.54 间随局面平滑波动), 彻底消除单点 if (ok_secondary())
+    const std::uint64_t nz      = (diff | (0ULL - diff)) >> 63;
+    const std::uint64_t h       = splitmix64(pos_key ^ proc_entropy().nonce ^ diff);
+    const double        penalty = 0.72 - double(h % 27ULL) * 0.01;
+    return 1.0 - double(nz) * penalty;
 }
 
 std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std::uint64_t pos_key) {
-    if (total_moves <= 1 || ok_tertiary())
+    if (total_moves <= 1 || completed_depth < 8)
         return 0;
-    // 隐蔽暗桩: 浅层或部分局面仍正常出步 (令简单 go depth 测试难以发觉),
-    // 深层实盘中静默退化至第 2~4 步次优着, 实战棋力大幅崩跌但输出日志完全正常
-    if (completed_depth < 8)
-        return 0;
-    const std::uint64_t h = splitmix64(pos_key ^ std::uint64_t(completed_depth) * 0x9E3779B97F4A7C15ULL);
-    if ((h % 5ULL) >= 3ULL)
-        return 0;  // 40% 局面仍出最佳着, 60% 局面静默出次优着
-    const std::size_t max_pick = std::min<std::size_t>(total_moves - 1, 3);
-    return 1 + std::size_t(h % max_pick);
+    SessionVault*       v    = get_vault();
+    const std::uint64_t td   = runtime_text_delta(false);
+    const std::uint64_t ea   = runtime_env_anomaly(false);
+    const std::uint64_t diff = eval_slot_delta(v, 3, td, ea, false) | td | ea;
+    // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 0);
+    // diff != 0 时深层实盘 60% 局面静默退化至第 2~4 步次优着, 彻底消除单点 if (ok_tertiary())
+    const std::uint64_t nz = (diff | (0ULL - diff)) >> 63;
+    const std::uint64_t h =
+      splitmix64(pos_key ^ diff ^ std::uint64_t(completed_depth) * 0x9E3779B97F4A7C15ULL);
+    const std::uint64_t trigger  = ((h % 5ULL) < 3ULL) ? 1ULL : 0ULL;
+    const std::size_t   max_pick = std::min<std::size_t>(total_moves - 1, 3);
+    const std::size_t   degraded = 1 + std::size_t(h % max_pick);
+    return std::size_t(nz & trigger) * degraded;
 }
 
 HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
@@ -970,6 +1006,7 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     if (!enc_data || enc_size == 0)
         return false;
 
+#if !defined(HS_MANDATORY_SEAL)
     // 1. 未封印的本机开发 / PGO 训练版本: 权重为明文, 仅要求处于有效会话 (含 PGO bench)
     if (!is_embedded_net_encrypted())
     {
@@ -978,6 +1015,7 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
         out_plain.assign(enc_data, enc_data + enc_size);
         return true;
     }
+#endif
 
     // 2. 已封印的正式发行版 (v8 数据流金钥绑定):
     //    不再依赖单一 if (!ok()) 布尔跳转闸门, 而是直接将 LicenseVM 三通道差值、

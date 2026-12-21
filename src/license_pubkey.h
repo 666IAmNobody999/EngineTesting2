@@ -1,7 +1,6 @@
 /*
   幻神引擎 授权公钥 (由 hs_keygen 自动生成, 请勿手动修改)
   公钥可以公开, 提交到 git 没有问题; 只靠公钥无法产生授权码。
-  fingerprint: ab569564fd688604
 */
 
 #ifndef HS_LICENSE_PUBKEY_H_INCLUDED

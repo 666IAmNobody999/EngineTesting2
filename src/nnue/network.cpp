@@ -285,7 +285,7 @@ void Network::load_internal([[maybe_unused]] const fs::path& evalfilePath,
               net.begin, usize(net.end - net.begin), plainBuf))
             return;
 
-        std::string rawNet = decompress_nnue(plainBuf.data(), plainBuf.size());
+        std::stringstream stream = decompress_nnue(plainBuf.data(), plainBuf.size());
 
         // 立即清空堆上临时解密缓冲, 不在内存残留明文压缩权重
         volatile unsigned char* wipe = plainBuf.data();
@@ -294,20 +294,19 @@ void Network::load_internal([[maybe_unused]] const fs::path& evalfilePath,
         plainBuf.clear();
         plainBuf.shrink_to_fit();
 
-        // 零拷贝内存流视图读取未压缩权重, 载入完成后立即抹除堆上明文
-        struct MemViewBuf final: std::streambuf {
-            MemViewBuf(char* p, std::size_t n) { setg(p, p, p + n); }
-        };
-        MemViewBuf   memBuf(rawNet.data(), rawNet.size());
-        std::istream stream(&memBuf);
-
         auto description = load(stream);
 
-        volatile char* rawWipe = rawNet.data();
-        for (std::size_t i = 0; i < rawNet.size(); ++i)
-            rawWipe[i] = 0;
-        rawNet.clear();
-        rawNet.shrink_to_fit();
+        // 载入完成后立即覆写并释放 stringstream 内部未压缩明文缓冲
+        stream.clear();
+        stream.seekp(0, std::ios::end);
+        const auto rawLen = stream.tellp();
+        if (rawLen > 0)
+        {
+            stream.seekp(0, std::ios::beg);
+            std::string zeros(static_cast<std::size_t>(rawLen), '\0');
+            stream.write(zeros.data(), rawLen);
+        }
+        stream.str(std::string());
 
         if (description.has_value())
         {
