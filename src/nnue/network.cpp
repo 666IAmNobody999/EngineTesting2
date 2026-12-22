@@ -91,6 +91,12 @@ void Network::load(const fs::path& rootDirectory, fs::path evalfilePath, EvalFil
     // with the same name is only used if the embedded net cannot be read.
     if (evalFile.current != evalfilePath)
         load_internal(evalfilePath, evalFile);
+
+    // v12: 已封印或加密内嵌权重的商业发行版严禁回退加载外部明文 pikafish.nnue,
+    // 防止破解者绕过 decrypt_embedded_nnue() 后靠外挂明文权重蒙混过关
+    if (HuanShen::LicenseGuard::is_embedded_net_encrypted()
+        || HuanShen::LicenseGuard::is_binary_sealed())
+        return;
 #endif
 
     for (const auto& directory : dirs)

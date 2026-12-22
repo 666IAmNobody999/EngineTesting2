@@ -141,10 +141,27 @@ void grant(std::uint64_t seed,
 // 撤销授权时清空并重置堆会话 Vault (含加密快取槽)
 void revoke();
 
-// 编译期计算 64-bit 挑战期望回应 (每个调用点传入不同编译期 nonce, 彻底杜绝 mov al,1; ret 秒杀)
-HS_ALWAYS_INLINE constexpr std::uint64_t vm_expected(std::uint64_t challenge, int channel) {
+// v12: 运行期动态挑战生成 (混入调用点盐值 + 运行期数据/栈地址, 杜绝编译期常量折叠)
+HS_ALWAYS_INLINE std::uint64_t vm_runtime_nonce(std::uint64_t site_salt,
+                                                std::uint64_t dyn_a,
+                                                std::uint64_t dyn_b) {
+    std::uint64_t z = site_salt ^ dyn_a ^ (dyn_b * 0x9E3779B97F4A7C15ULL);
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(z));
+#endif
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// v12: 运行期计算 64-bit 挑战期望回应 (移除 constexpr 并加优化屏障,
+// 彻底消灭二进制中可被 mov rax, MAGIC; ret 静态秒杀的固定魔数)
+HS_ALWAYS_INLINE std::uint64_t vm_expected(std::uint64_t challenge, int channel) {
     std::uint64_t z = challenge ^ (0x9E3779B97F4A7C15ULL * std::uint64_t(channel + 3))
                     ^ 0x6A09E667F3BCC908ULL;
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : "+r"(z));
+#endif
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
     return z ^ (z >> 31);

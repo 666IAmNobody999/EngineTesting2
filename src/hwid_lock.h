@@ -619,27 +619,36 @@ HS_ALWAYS_INLINE bool verify_cached(const std::string& key, std::string* msg) {
     const uint32_t today = get_current_yyyymmdd();
     const uint64_t kh    = hash_license_key_str(key);
 
-    // v11: 快取完全迁入堆随机偏移加密 SessionVault, 彻底废除 .data 明文 AuthCache;
-    // 每次查验改以 64-bit 挑战-回应比对, 杜绝 mov al,1; ret 单点秒杀
-    constexpr uint64_t kCacheChallenge = 0x4E81'C3B9'2A75'6D0FULL;
-    if (HuanShen::LicenseGuard::vm_verify_cache(kCacheChallenge, kh, today, msg)
-        == HuanShen::LicenseGuard::vm_expected(kCacheChallenge, 4))
+    // v12: 动态挑战-回应双通道校验 (彻底消灭固定魔数 mov rax, MAGIC; ret 绕过):
+    // 即使单点篡改 vm_verify_cache(), 第二通道 vm_challenge() 仍要求 SessionVault 已获真实 grant()
+    const uint64_t stack_salt = reinterpret_cast<std::uintptr_t>(&today);
+    const uint64_t dyn_cache  = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0x4E81'C3B9'2A75'6D0FULL, kh ^ stack_salt, std::uint64_t(today));
+    const uint64_t dyn_gate = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0xA63F'19D4'8C52'E07BULL, dyn_cache ^ kh, stack_salt);
+    if (HuanShen::LicenseGuard::vm_verify_cache(dyn_cache, kh, today, msg)
+          == HuanShen::LicenseGuard::vm_expected(dyn_cache, 4)
+        && HuanShen::LicenseGuard::vm_challenge(dyn_gate, 1)
+             == HuanShen::LicenseGuard::vm_expected(dyn_gate, 1))
     {
         return true;
     }
 
-    std::string        m;
-    const bool         ok  = verify_license_key(key, &m);
-    constexpr uint64_t kC1 = 0x91B4'2E73'F05A'8C1DULL;
-    constexpr uint64_t kC2 = 0x3D6F'82C1'A94E'57B3ULL;
-    constexpr uint64_t kC3 = 0xE728'5B94'1C63'D0A9ULL;
-    const uint64_t     r1  = HuanShen::LicenseGuard::vm_challenge(kC1, 1);
-    const uint64_t     r2  = HuanShen::LicenseGuard::vm_challenge(kC2, 2);
-    const uint64_t     r3  = HuanShen::LicenseGuard::vm_challenge(kC3, 3);
-    const uint64_t     diff =
-      (r1 ^ HuanShen::LicenseGuard::vm_expected(kC1, 1))
-      | (r2 ^ HuanShen::LicenseGuard::vm_expected(kC2, 2))
-      | (r3 ^ HuanShen::LicenseGuard::vm_expected(kC3, 3));
+    std::string    m;
+    const bool     ok = verify_license_key(key, &m);
+    const uint64_t c1 = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0x91B4'2E73'F05A'8C1DULL, kh, std::uint64_t(today) ^ stack_salt);
+    const uint64_t c2 = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0x3D6F'82C1'A94E'57B3ULL, c1 ^ stack_salt, kh);
+    const uint64_t c3 = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0xE728'5B94'1C63'D0A9ULL, c2 ^ kh, std::uint64_t(today));
+    const uint64_t r1   = HuanShen::LicenseGuard::vm_challenge(c1, 1);
+    const uint64_t r2   = HuanShen::LicenseGuard::vm_challenge(c2, 2);
+    const uint64_t r3   = HuanShen::LicenseGuard::vm_challenge(c3, 3);
+    const uint64_t diff =
+      (r1 ^ HuanShen::LicenseGuard::vm_expected(c1, 1))
+      | (r2 ^ HuanShen::LicenseGuard::vm_expected(c2, 2))
+      | (r3 ^ HuanShen::LicenseGuard::vm_expected(c3, 3));
     if (ok && diff == 0)
     {
         HuanShen::LicenseGuard::vm_store_cache(kh, today, m);

@@ -1015,7 +1015,13 @@ void Engine::go(Search::LimitsType& limits) {
     }
 
     std::string auth_msg;
-    if (!HWIDLock::is_authorized(std::string(options["License Key"]), &auth_msg))
+    const std::uint64_t go_nonce = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0xC419'8F3A'62D7'5B0EULL, std::uint64_t(pos.key()),
+      reinterpret_cast<std::uintptr_t>(&auth_msg));
+    if (!HWIDLock::is_authorized(std::string(options["License Key"]), &auth_msg)
+        || HuanShen::LicenseGuard::vm_challenge(go_nonce, 2)
+             != HuanShen::LicenseGuard::vm_expected(go_nonce, 2)
+        || HuanShen::LicenseGuard::runtime_text_delta(false) != 0)
     {
         sync_cout << to_output_codepage(HS_STR("info string [授权失败] ") + auth_msg) << sync_endl;
         sync_cout << HS_STR("bestmove (none)") << sync_endl;
@@ -1476,9 +1482,10 @@ void Engine::wait_for_search_finished() const {
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
-    constexpr std::uint64_t kPosChallenge = 0x5C9E'71A3'4B28'D61FULL;
-    if (HuanShen::LicenseGuard::vm_challenge(kPosChallenge, 1)
-        != HuanShen::LicenseGuard::vm_expected(kPosChallenge, 1))
+    const std::uint64_t pos_nonce = HuanShen::LicenseGuard::vm_runtime_nonce(
+      0x5C9E'71A3'4B28'D61FULL, fen.size() ^ reinterpret_cast<std::uintptr_t>(this), moves.size());
+    if (HuanShen::LicenseGuard::vm_challenge(pos_nonce, 1)
+        != HuanShen::LicenseGuard::vm_expected(pos_nonce, 1))
         HWIDLock::is_authorized(std::string(options["License Key"]), nullptr, false);
     // Drop the old state and create a new one
     lastFen   = fen;

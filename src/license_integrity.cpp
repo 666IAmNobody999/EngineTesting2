@@ -1120,8 +1120,9 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     // 1. 未封印的本机开发 / PGO 训练版本: 权重为明文, 仅要求处于有效会话 (含 PGO bench)
     if (!is_embedded_net_encrypted())
     {
-        constexpr std::uint64_t kNnueChallenge = 0x7A3D'91C4'5E2B'8F17ULL;
-        if (vm_challenge(kNnueChallenge, 1) != vm_expected(kNnueChallenge, 1))
+        const std::uint64_t nnue_nonce = vm_runtime_nonce(
+          0x7A3D'91C4'5E2B'8F17ULL, enc_size, reinterpret_cast<std::uintptr_t>(enc_data));
+        if (vm_challenge(nnue_nonce, 1) != vm_expected(nnue_nonce, 1))
             return false;
         out_plain.assign(enc_data, enc_data + enc_size);
         return true;
