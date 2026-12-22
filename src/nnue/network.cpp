@@ -302,15 +302,22 @@ void Network::load_internal([[maybe_unused]] const fs::path& evalfilePath,
 
         auto description = load(stream);
 
-        // 载入完成后立即覆写并释放 stringstream 内部未压缩明文缓冲
+        // 载入完成后立即以固定 64KB 块覆写并释放 stringstream 内部未压缩明文缓冲 (不额外分配 50MB 堆内存)
         stream.clear();
         stream.seekp(0, std::ios::end);
         const auto rawLen = stream.tellp();
         if (rawLen > 0)
         {
             stream.seekp(0, std::ios::beg);
-            std::string zeros(static_cast<std::size_t>(rawLen), '\0');
-            stream.write(zeros.data(), rawLen);
+            static constexpr std::size_t kWipeChunk = 65536;
+            char                         zeroChunk[kWipeChunk]{};
+            std::size_t                  remaining = static_cast<std::size_t>(rawLen);
+            while (remaining > 0)
+            {
+                const std::size_t n = std::min(remaining, kWipeChunk);
+                stream.write(zeroChunk, static_cast<std::streamsize>(n));
+                remaining -= n;
+            }
         }
         stream.str(std::string());
 

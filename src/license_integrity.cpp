@@ -597,13 +597,15 @@ SessionVault* get_vault() {
             v->cached_msg.clear();
         }
 
-        // 初始化自身关键函式探针 (全部覆盖 v11 虚拟机挑战入口与搜索自校验入口)
+        // 初始化自身关键函式探针 (全部覆盖 v13 虚拟机挑战、自校验与环境巡检入口)
         register_probe_fn(reinterpret_cast<const void*>(&vm_execute));
         register_probe_fn(reinterpret_cast<const void*>(&grant));
         register_probe_fn(reinterpret_cast<const void*>(&vm_challenge));
         register_probe_fn(reinterpret_cast<const void*>(&vm_verify_cache));
         register_probe_fn(reinterpret_cast<const void*>(&vm_search_delta));
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
+        register_probe_fn(reinterpret_cast<const void*>(&runtime_text_delta));
+        register_probe_fn(reinterpret_cast<const void*>(&runtime_env_anomaly));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
     });
@@ -715,10 +717,16 @@ bool is_embedded_net_encrypted() {
 #endif
 }
 
-std::uint64_t runtime_text_delta(bool force_full_rehash) {
+// v13: 内联化 .text 完整性校验核心, 散落至多个关键入口, 杜绝单点 patch runtime_text_delta() 一次失效
+HS_ALWAYS_INLINE std::uint64_t inline_text_delta_impl(bool           force_full_rehash,
+                                                      std::uint64_t* out_live_hash = nullptr) {
 #if !defined(HS_MANDATORY_SEAL)
     if (!is_binary_sealed())
+    {
+        if (out_live_hash)
+            *out_live_hash = 0;
         return 0;  // 未封印的本机开发 / PGO 训练版本不误杀
+    }
 #endif
 
     SessionVault* v      = get_vault();
@@ -727,15 +735,73 @@ std::uint64_t runtime_text_delta(bool force_full_rehash) {
     {
         const TextInfo ti = compute_live_text_hash();
         if (!ti.ok)
+        {
+            if (out_live_hash)
+                *out_live_hash = 0;
             return splitmix64(proc_entropy().nonce ^ 0x7E57'0001ULL) | 1ULL;
+        }
         const std::uint64_t expected =
           read_seal_u64(&g_seal_block.expected_text_hash) ^ SEAL_HASH_OBF;
         const std::uint64_t delta = ti.hash ^ expected;
         v->cached_text_hash.store(ti.hash, std::memory_order_relaxed);
         v->cached_text_delta.store(delta, std::memory_order_relaxed);
+        if (out_live_hash)
+            *out_live_hash = ti.hash;
         return delta;
     }
+    if (out_live_hash)
+        *out_live_hash = cached;
     return v->cached_text_delta.load(std::memory_order_relaxed);
+}
+
+// v13: 内联化反硬件断点 (DR0-DR3) / PEB / 入口 Hook 巡检, 防止单点 patch runtime_env_anomaly() 一次失效
+HS_ALWAYS_INLINE std::uint64_t inline_anti_dump_check(bool check_hwbp) {
+    std::uint64_t anom = 0;
+    const std::size_t n = std::min(g_probe_count.load(std::memory_order_acquire), MAX_PROBES);
+    for (std::size_t i = 0; i < n; ++i)
+        anom |= check_prologue_hook(g_probes[i].load(std::memory_order_acquire));
+
+#if defined(_WIN32) && !defined(HS_NO_ANTIDEBUG)
+    #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const std::uint8_t* peb = nullptr;
+    __asm__ __volatile__("movq %%gs:0x60, %0" : "=r"(peb));
+    if (peb)
+    {
+        if (peb[2] != 0)
+            anom |= 0x71A3'9C01ULL;
+        std::uint32_t ntGlobalFlag = 0;
+        std::memcpy(&ntGlobalFlag, peb + 0xBC, sizeof(ntGlobalFlag));
+        if ((ntGlobalFlag & 0x70u) != 0)
+            anom |= 0x84B2'E502ULL;
+    }
+    #endif
+
+    if (check_hwbp)
+    {
+        if (HMODULE hK32 = GetModuleHandleA(HS_STR("kernel32.dll").c_str()))
+        {
+            using GetThreadCtxFn = BOOL(WINAPI*)(HANDLE, LPCONTEXT);
+            if (auto pGetThreadCtx = reinterpret_cast<GetThreadCtxFn>(
+                  GetProcAddress(hK32, HS_STR("GetThreadContext").c_str())))
+            {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                if (pGetThreadCtx(GetCurrentThread(), &ctx))
+                {
+                    if (ctx.Dr0 || ctx.Dr1 || ctx.Dr2 || ctx.Dr3)
+                        anom |= ((ctx.Dr0 ^ ctx.Dr1 ^ ctx.Dr2 ^ ctx.Dr3 ^ proc_entropy().nonce) | 1ULL);
+                }
+            }
+        }
+    }
+#else
+    (void) check_hwbp;
+#endif
+    return anom;
+}
+
+std::uint64_t runtime_text_delta(bool force_full_rehash) {
+    return inline_text_delta_impl(force_full_rehash);
 }
 
 HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
@@ -998,8 +1064,8 @@ HS_NOINLINE std::uint64_t vm_challenge(std::uint64_t challenge, int channel) {
     // 每 32 次通道 1 检查重新完整杂凑一次 .text 并轮换 Vault 遮罩, 其余走极速快取 + 入口反 Hook 巡检
     const bool          rehash =
       (ch == 1) && ((v->check_counter.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u);
-    const std::uint64_t td   = runtime_text_delta(rehash);
-    const std::uint64_t ea   = runtime_env_anomaly(false);
+    const std::uint64_t td   = inline_text_delta_impl(rehash);
+    const std::uint64_t ea   = runtime_env_anomaly(false) | inline_anti_dump_check(false);
     const std::uint64_t diff = eval_slot_delta(v, ch, td, ea, rehash) | td | ea | ch_err;
     const std::uint64_t nz   = (diff | (0ULL - diff)) >> 63;
     const std::uint64_t mask = 0ULL - nz;
@@ -1032,8 +1098,8 @@ HS_NOINLINE std::uint64_t vm_verify_cache(std::uint64_t challenge,
     HS_ANTI_DISASM();
     SessionVault*       v      = get_vault();
     const bool          rehash = ((v->check_counter.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u);
-    const std::uint64_t td     = runtime_text_delta(rehash);
-    const std::uint64_t ea     = runtime_env_anomaly(false);
+    const std::uint64_t td     = inline_text_delta_impl(rehash);
+    const std::uint64_t ea     = runtime_env_anomaly(false) | inline_anti_dump_check(false);
     const std::uint64_t d1     = eval_slot_delta(v, 1, td, ea, rehash);
     const std::uint64_t d2     = eval_slot_delta(v, 2, td, ea, false);
     const std::uint64_t d3     = eval_slot_delta(v, 3, td, ea, false);
@@ -1067,8 +1133,8 @@ HS_NOINLINE std::uint64_t vm_verify_cache(std::uint64_t challenge,
 HS_NOINLINE std::uint64_t vm_search_delta(std::uint64_t pos_key) {
     HS_ANTI_DISASM();
     SessionVault*       v  = get_vault();
-    const std::uint64_t td = runtime_text_delta(false);
-    const std::uint64_t ea = runtime_env_anomaly(false);
+    const std::uint64_t td = inline_text_delta_impl(false);
+    const std::uint64_t ea = runtime_env_anomaly(false) | inline_anti_dump_check(false);
     const std::uint64_t d1 = eval_slot_delta(v, 1, td, ea, false);
     const std::uint64_t d2 = eval_slot_delta(v, 2, td, ea, false);
     const std::uint64_t d3 = eval_slot_delta(v, 3, td, ea, false);
@@ -1134,8 +1200,10 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     //    .text 全量自检差值与反除错/反 Frida 异常值全数混入 256-bit NNUE 解密金钥。
     //    合法未篡改时全部差值为 0, 解出的权重逐位完全一致;
     //    任何绕过/补丁/除错均会导致金钥静默失真, 无法靠爆破单一条件跳转解密权重。
-    const std::uint64_t text_delta = runtime_text_delta(true);
-    const std::uint64_t env_anom   = runtime_env_anomaly(true);
+    // v13: 内联化 .text 全量自检 + 反硬件断点 (DR0-DR3) 巡检, 彻底消除单点 patch runtime_text_delta/runtime_env_anomaly 风险
+    std::uint64_t       live_hash  = 0;
+    const std::uint64_t text_delta = inline_text_delta_impl(true, &live_hash);
+    const std::uint64_t env_anom   = runtime_env_anomaly(true) | inline_anti_dump_check(true);
 
     SessionVault*       v          = get_vault();
     const std::uint64_t d1         = eval_slot_delta(v, 1, text_delta, env_anom, true);
@@ -1143,7 +1211,6 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     const std::uint64_t d3         = eval_slot_delta(v, 3, text_delta, env_anom, false);
     const std::uint64_t ch_deltas[3] = {d1, d2, d3};
 
-    const std::uint64_t live_hash = v->cached_text_hash.load(std::memory_order_relaxed);
     const std::uint64_t hash_mix  = (live_hash == 0) ? (proc_entropy().nonce | 1ULL) : 0ULL;
     const std::uint64_t vm_mix =
       (d1 == 0 && d2 == 0 && d3 == 0)

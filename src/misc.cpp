@@ -716,16 +716,26 @@ std::stringstream decompress_nnue(const void* data, usize size) {
     std::vector<char> buffOut(ZSTD_DStreamOutSize());
     ZSTD_inBuffer     input = {data, size, 0};
 
+    auto wipe_chunk = [&]() {
+        volatile char* p = buffOut.data();
+        for (usize i = 0; i < buffOut.size(); ++i)
+            p[i] = 0;
+    };
+
     while (input.pos < input.size)
     {
         ZSTD_outBuffer output = {buffOut.data(), buffOut.size(), 0};
         usize const    ret    = ZSTD_decompressStream(dctx.get(), &output, &input);
         if (ZSTD_isError(ret))
+        {
+            wipe_chunk();
             return std::stringstream{};
+        }
 
         ss.write(buffOut.data(), output.pos);
     }
 
+    wipe_chunk();
     return ss;
 }
 
