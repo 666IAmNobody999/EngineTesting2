@@ -103,6 +103,22 @@ static Value* buildOpaqueZero(IRBuilder<>& B, GlobalVariable* opaqueGV, Type* ta
     return B.CreateZExtOrTrunc(z32, targetTy);
 }
 
+static inline bool isBranchOpcode(unsigned opc) {
+#if LLVM_VERSION_MAJOR >= 23
+    return opc == Instruction::UncondBr || opc == Instruction::CondBr;
+#else
+    return opc == Instruction::Br;
+#endif
+}
+
+static inline Value* getCondBranchCondition(Instruction* T) {
+#if LLVM_VERSION_MAJOR >= 23
+    return cast<CondBrInst>(T)->getCondition();
+#else
+    return cast<BranchInst>(T)->getCondition();
+#endif
+}
+
 // Pass 1: Control-Flow Flattening (CFF)
 static void flattenFunction(Function& F, GlobalVariable* opaqueGV, SplitMix64& rng) {
     if (F.size() < 4 || hasUnsupportedCFGFeatures(F))
@@ -119,17 +135,17 @@ static void flattenFunction(Function& F, GlobalVariable* opaqueGV, SplitMix64& r
 
     // Only flatten when entry ends in an unconditional/conditional branch
     Instruction* entryTerm = entryBB->getTerminator();
-    if (!entryTerm || entryTerm->getOpcode() != Instruction::Br)
+    if (!entryTerm || !isBranchOpcode(entryTerm->getOpcode()))
         return;
 
-    // Ensure every block in origBBs ends in Br, Ret, Switch, or Unreachable
+    // Ensure every block in origBBs ends in Br, Ret, or Unreachable
     for (BasicBlock* BB : origBBs)
     {
         Instruction* T = BB->getTerminator();
         if (!T)
             return;
         unsigned opc = T->getOpcode();
-        if (opc != Instruction::Br && opc != Instruction::Ret && opc != Instruction::Unreachable)
+        if (!isBranchOpcode(opc) && opc != Instruction::Ret && opc != Instruction::Unreachable)
             return;
     }
 
@@ -251,7 +267,7 @@ static void flattenFunction(Function& F, GlobalVariable* opaqueGV, SplitMix64& r
         sw->addCase(ConstantInt::get(i32Ty, stateIds[i]), BB);
 
         Instruction* T = BB->getTerminator();
-        if (!T || T->getOpcode() != Instruction::Br)
+        if (!T || !isBranchOpcode(T->getOpcode()))
             continue;
 
         if (T->getNumSuccessors() == 1)
@@ -271,7 +287,7 @@ static void flattenFunction(Function& F, GlobalVariable* opaqueGV, SplitMix64& r
             uint32_t fId = findStateId(T->getSuccessor(1));
             if (tId == 0 || fId == 0)
                 continue;
-            Value*      cond = T->getOperand(0);
+            Value*      cond = getCondBranchCondition(T);
             IRBuilder<> B(T);
             Value*      oz   = buildOpaqueZero(B, opaqueGV, i32Ty);
             Value*      sel  = B.CreateSelect(cond, ConstantInt::get(i32Ty, tId),
