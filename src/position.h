@@ -242,7 +242,8 @@ inline int      trappedC     = 0;
 inline int      trappedB     = 0;
 inline int      trappedP     = 0;
 
-void detect(const class Position& pos, bool analysisMode);
+void     detect(const class Position& pos, bool analysisMode);
+Bitboard active_strip_mask(const class Position& pos, Color c);
 }  // namespace FortressConfig
 
 class Position {

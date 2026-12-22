@@ -76,6 +76,28 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
     return scale_evaluation(nnue, pos);
 }
 
+Value Eval::evaluate_stripped(const Eval::NNUE::Network& network,
+                              const Position&            pos,
+                              Bitboard                   stripMask) {
+    Position  cleanPos;
+    StateInfo cleanSt;
+    pos.make_stripped_copy(stripMask, cleanPos, cleanSt);
+    if (cleanPos.checkers())
+        return VALUE_NONE;
+
+    thread_local Eval::NNUE::AccumulatorStack  tmpAcc;
+    thread_local Eval::NNUE::AccumulatorCaches cleanCaches(network);
+    thread_local const Eval::NNUE::Network*    cachedNet = &network;
+    if (cachedNet != &network) [[unlikely]]
+    {
+        cleanCaches.clear(network);
+        cachedNet = &network;
+    }
+    tmpAcc.reset();
+    Value nnue = network.evaluate(cleanPos, tmpAcc, cleanCaches);
+    return scale_evaluation(nnue, cleanPos);
+}
+
 // Applies material and rule60 scaling to the raw NNUE eval
 Value scale_evaluation(Value nnue, const Position& pos) {
     int v = nnue;

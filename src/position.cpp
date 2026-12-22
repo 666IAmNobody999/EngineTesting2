@@ -4376,6 +4376,141 @@ static Bitboard bounded_pocket(
     return visited;
 }
 
+struct CageInfo {
+    Bitboard trapped      = 0;
+    Bitboard cage         = 0;
+    Bitboard trappedPawns = 0;
+    Bitboard barrierPawns = 0;
+    Bitboard sealMask     = 0;
+    Bitboard seal         = 0;
+    int      rCnt         = 0;
+    int      nCnt         = 0;
+    int      cCnt         = 0;
+    int      bCnt         = 0;
+    int      pCnt         = 0;
+};
+
+static bool compute_cage(const Position& pos, Color c, CageInfo& out) {
+    const Color    opp   = ~c;
+    const Bitboard occ   = pos.pieces();
+    const Bitboard oppBB = pos.pieces(opp);
+
+    // Pass 1: per-piece bounded reachability on actual board occupancy.
+    Bitboard cand    = pos.pieces(c, ROOK, KNIGHT, CANNON, BISHOP);
+    Bitboard trapped = 0;
+    Bitboard pockets[SQUARE_NB]{};
+
+    Bitboard b = cand;
+    while (b)
+    {
+        Square    s  = pop_lsb(b);
+        PieceType pt = type_of(pos.piece_on(s));
+        Bitboard  pk = bounded_pocket(pt, s, occ, oppBB, max_pocket_squares(pt));
+        if (pk)
+        {
+            trapped |= square_bb(s);
+            pockets[s] = pk;
+        }
+    }
+
+    // Pass 2: fixed-point mutual-blocking check. Any trapped piece that has at
+    // least one internal empty square can vacate its square; verify no other
+    // trapped piece can escape or capture through those vacatable squares.
+    bool changed = true;
+    while (changed && trapped)
+    {
+        changed            = false;
+        Bitboard vacatable = 0;
+        Bitboard t         = trapped;
+        while (t)
+        {
+            Square s = pop_lsb(t);
+            if (popcount(pockets[s]) >= 2)
+                vacatable |= square_bb(s);
+        }
+
+        if (!vacatable)
+            break;
+
+        Bitboard relaxedOcc = occ & ~vacatable;
+        t                   = trapped;
+        while (t)
+        {
+            Square    s  = pop_lsb(t);
+            PieceType pt = type_of(pos.piece_on(s));
+            Bitboard  pk =
+              bounded_pocket(pt, s, relaxedOcc | square_bb(s), oppBB, max_pocket_squares(pt));
+            if (!pk)
+            {
+                trapped ^= square_bb(s);
+                pockets[s] = 0;
+                changed    = true;
+            }
+            else
+                pockets[s] = pk;
+        }
+    }
+
+    Bitboard cage = 0;
+    {
+        Bitboard t = trapped;
+        while (t)
+            cage |= pockets[pop_lsb(t)];
+    }
+
+    // Also include completely immobile own pawns adjacent to the trapped cage
+    // (cannot advance/step to an empty square and cannot capture any opponent piece).
+    Bitboard ownPawns     = pos.pieces(c, PAWN);
+    Bitboard trappedPawns = 0;
+    while (ownPawns)
+    {
+        Square   s   = pop_lsb(ownPawns);
+        Bitboard atk = attacks_bb(PAWN, s, c);
+        if ((square_bb(s) & ortho_adj(cage)) && !(atk & ~occ) && !(atk & oppBB))
+            trappedPawns |= square_bb(s);
+    }
+    trapped |= trappedPawns;
+    cage    |= trappedPawns;
+
+    int rCnt    = popcount(trapped & pos.pieces(c, ROOK));
+    int nCnt    = popcount(trapped & pos.pieces(c, KNIGHT));
+    int cCnt    = popcount(trapped & pos.pieces(c, CANNON));
+    int bCnt    = popcount(trapped & pos.pieces(c, BISHOP));
+    int pCnt    = popcount(trappedPawns);
+    int tot     = rCnt + nCnt + cCnt + bCnt + pCnt;
+    int maj     = rCnt + nCnt + cCnt;
+    int trapVal = rCnt * RookValue + nCnt * KnightValue + cCnt * CannonValue;
+
+    if (tot < 3 || maj < 2 || rCnt < 1 || trapVal < RookValue + CannonValue)
+        return false;
+
+    Bitboard bp = pos.pieces(opp, PAWN) & ortho_adj(cage);
+
+    // Opponent pieces that directly seal the perimeter of the trapped cage
+    // or legal forward/sideways steps of trapped own pawns.
+    Bitboard sealMask = ortho_adj(cage);
+    Bitboard tp       = trappedPawns;
+    while (tp)
+        sealMask |= attacks_bb(PAWN, pop_lsb(tp), c);
+    Bitboard seal = oppBB & sealMask;
+
+    if (!bp && !seal)
+        return false;
+
+    out.trapped      = trapped;
+    out.cage         = cage;
+    out.trappedPawns = trappedPawns;
+    out.barrierPawns = bp;
+    out.sealMask     = sealMask;
+    out.seal         = seal;
+    out.rCnt         = rCnt;
+    out.nCnt         = nCnt;
+    out.cCnt         = cCnt;
+    out.bCnt         = bCnt;
+    out.pCnt         = pCnt;
+    return true;
+}
+
 void detect(const Position& pos, bool analysisMode) {
     active       = false;
     cageBB       = 0;
@@ -4386,129 +4521,84 @@ void detect(const Position& pos, bool analysisMode) {
     if (!analysisMode)
         return;
 
-    const Bitboard occ = pos.pieces();
-
     for (Color c : {WHITE, BLACK})
     {
-        const Color    opp   = ~c;
-        const Bitboard oppBB = pos.pieces(opp);
+        const Color opp = ~c;
         if (pos.major_material(c) - pos.major_material(opp) < RookValue + CannonValue)
             continue;
 
-        // Pass 1: per-piece bounded reachability on actual board occupancy.
-        Bitboard cand    = pos.pieces(c, ROOK, KNIGHT, CANNON, BISHOP);
-        Bitboard trapped = 0;
-        Bitboard pockets[SQUARE_NB]{};
-
-        Bitboard b = cand;
-        while (b)
-        {
-            Square    s  = pop_lsb(b);
-            PieceType pt = type_of(pos.piece_on(s));
-            Bitboard  pk = bounded_pocket(pt, s, occ, oppBB, max_pocket_squares(pt));
-            if (pk)
-            {
-                trapped |= square_bb(s);
-                pockets[s] = pk;
-            }
-        }
-
-        // Pass 2: fixed-point mutual-blocking check. Any trapped piece that has at
-        // least one internal empty square can vacate its square; verify no other
-        // trapped piece can escape or capture through those vacatable squares.
-        bool changed = true;
-        while (changed && trapped)
-        {
-            changed            = false;
-            Bitboard vacatable = 0;
-            Bitboard t         = trapped;
-            while (t)
-            {
-                Square s = pop_lsb(t);
-                if (popcount(pockets[s]) >= 2)
-                    vacatable |= square_bb(s);
-            }
-
-            if (!vacatable)
-                break;
-
-            Bitboard relaxedOcc = occ & ~vacatable;
-            t                   = trapped;
-            while (t)
-            {
-                Square    s  = pop_lsb(t);
-                PieceType pt = type_of(pos.piece_on(s));
-                Bitboard  pk = bounded_pocket(
-                  pt, s, relaxedOcc | square_bb(s), oppBB, max_pocket_squares(pt));
-                if (!pk)
-                {
-                    trapped ^= square_bb(s);
-                    pockets[s] = 0;
-                    changed    = true;
-                }
-                else
-                    pockets[s] = pk;
-            }
-        }
-
-        Bitboard cage = 0;
-        {
-            Bitboard t = trapped;
-            while (t)
-                cage |= pockets[pop_lsb(t)];
-        }
-
-        // Also include completely immobile own pawns adjacent to the trapped cage
-        // (cannot advance/step to an empty square and cannot capture any opponent piece).
-        Bitboard ownPawns     = pos.pieces(c, PAWN);
-        Bitboard trappedPawns = 0;
-        while (ownPawns)
-        {
-            Square   s   = pop_lsb(ownPawns);
-            Bitboard atk = attacks_bb(PAWN, s, c);
-            if ((square_bb(s) & ortho_adj(cage)) && !(atk & ~occ) && !(atk & oppBB))
-                trappedPawns |= square_bb(s);
-        }
-        trapped |= trappedPawns;
-        cage    |= trappedPawns;
-
-        int rCnt    = popcount(trapped & pos.pieces(c, ROOK));
-        int nCnt    = popcount(trapped & pos.pieces(c, KNIGHT));
-        int cCnt    = popcount(trapped & pos.pieces(c, CANNON));
-        int bCnt    = popcount(trapped & pos.pieces(c, BISHOP));
-        int pCnt    = popcount(trappedPawns);
-        int tot     = rCnt + nCnt + cCnt + bCnt + pCnt;
-        int maj     = rCnt + nCnt + cCnt;
-        int trapVal = rCnt * RookValue + nCnt * KnightValue + cCnt * CannonValue;
-
-        if (tot < 3 || maj < 2 || rCnt < 1 || trapVal < RookValue + CannonValue)
-            continue;
-
-        Bitboard bp = pos.pieces(opp, PAWN) & ortho_adj(cage);
-
-        // Opponent pieces that directly seal the perimeter of the trapped cage
-        // or legal forward/sideways steps of trapped own pawns.
-        Bitboard sealMask = ortho_adj(cage);
-        Bitboard tp       = trappedPawns;
-        while (tp)
-            sealMask |= attacks_bb(PAWN, pop_lsb(tp), c);
-        Bitboard seal = oppBB & sealMask;
-
-        if (!bp && !seal)
+        CageInfo info;
+        if (!compute_cage(pos, c, info))
             continue;
 
         active       = true;
         trappedColor = c;
-        cageBB       = cage;
-        barrierPawns = bp;
-        barrierOpp   = bp ? Bitboard(0) : seal;
-        trappedR     = rCnt;
-        trappedN     = nCnt;
-        trappedC     = cCnt;
-        trappedB     = bCnt;
-        trappedP     = pCnt;
+        cageBB       = info.cage;
+        barrierPawns = info.barrierPawns;
+        barrierOpp   = info.barrierPawns ? Bitboard(0) : info.seal;
+        trappedR     = info.rCnt;
+        trappedN     = info.nCnt;
+        trappedC     = info.cCnt;
+        trappedB     = info.bCnt;
+        trappedP     = info.pCnt;
         return;
     }
+}
+
+Bitboard active_strip_mask(const Position& pos, Color c) {
+    CageInfo info;
+    if (!compute_cage(pos, c, info))
+        return 0;
+
+    const Color    opp      = ~c;
+    const Bitboard occ      = pos.pieces();
+    const Bitboard oppBB    = pos.pieces(opp);
+    Bitboard       trueSeal = 0;
+
+    // Verify each opponent piece on the cage perimeter: include it as a pinned
+    // guardian only if removing it allows at least one trapped piece to escape
+    // or capture. Free pieces merely passing by the cage are preserved.
+    Bitboard cand = info.seal & ~pos.pieces(opp, KING);
+    while (cand)
+    {
+        Square   sq         = pop_lsb(cand);
+        Bitboard occWithout = occ ^ square_bb(sq);
+        Bitboard oppWithout = oppBB ^ square_bb(sq);
+        bool     essential  = false;
+
+        Bitboard t = info.trapped & ~info.trappedPawns;
+        while (t)
+        {
+            Square    ts = pop_lsb(t);
+            PieceType pt = type_of(pos.piece_on(ts));
+            if (!bounded_pocket(pt, ts, occWithout, oppWithout, max_pocket_squares(pt)))
+            {
+                essential = true;
+                break;
+            }
+        }
+        if (!essential)
+        {
+            Bitboard tp = info.trappedPawns;
+            while (tp)
+            {
+                Square   ts  = pop_lsb(tp);
+                Bitboard atk = attacks_bb(PAWN, ts, c);
+                if ((atk & ~occWithout) || (atk & oppWithout))
+                {
+                    essential = true;
+                    break;
+                }
+            }
+        }
+
+        if (essential)
+            trueSeal |= square_bb(sq);
+    }
+
+    // Keep defensive bishops on the board when stripping: even an immobilized
+    // bishop still prevents bare-king mating patterns (e.g. lone knight vs king).
+    return (info.trapped & ~pos.pieces(c, BISHOP)) | trueSeal;
 }
 
 }  // namespace FortressConfig

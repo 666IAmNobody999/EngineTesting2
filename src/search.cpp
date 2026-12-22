@@ -4019,6 +4019,96 @@ bool is_rp_vs_nca_fortress_pv(Position&                pos,
     return (rpSide == rootStm) ? (v > VALUE_ZERO) : (v < VALUE_ZERO);
 }
 
+// Analysis-only display correction for trapped-cage fortresses: if the PV ends
+// with >= 16 consecutive idle plies (no captures, no pawn moves, cage intact),
+// re-evaluate the PV endpoint with BOTH trapped pieces and essential pinned
+// guardian pieces stripped. When the truly free pieces outside the cage cannot
+// force a win, damp the inflated score instead of reporting a false 100% win.
+Value adjust_trapped_fortress_pv(Position&                    pos,
+                                 const Eval::NNUE::Network&   network,
+                                 const std::vector<Move>&     pvMoves,
+                                 Value                        v) {
+    if (!FortressConfig::active || pvMoves.size() < 16 || is_decisive(v) || v == VALUE_ZERO)
+        return v;
+
+    const Color rootStm  = pos.side_to_move();
+    const Color trappedC = FortressConfig::trappedColor;
+    const Color attacker = ~trappedC;
+    const bool  favorsAttacker = (attacker == rootStm) ? (v > VALUE_ZERO) : (v < VALUE_ZERO);
+    if (!favorsAttacker)
+        return v;
+
+    std::vector<StateInfo> states(pvMoves.size());
+    std::vector<Move>      played;
+    played.reserve(pvMoves.size());
+
+    int      prevPieces   = pos.count<ALL_PIECES>();
+    Bitboard prevPawns    = pos.pieces(PAWN);
+    int      idlePlies    = 0;
+    Value    result       = v;
+    bool     hasIdleCheck = false;
+
+    for (usize k = 0; k < pvMoves.size(); ++k)
+    {
+        const Move m = pvMoves[k];
+        if (!m.is_ok() || !MoveList<ALL>(pos).contains(m))
+            break;
+
+        pos.do_move(m, states[k]);
+        played.push_back(m);
+
+        const int      curPieces = pos.count<ALL_PIECES>();
+        const Bitboard curPawns  = pos.pieces(PAWN);
+        const Bitboard cage      = FortressConfig::cageBB;
+        const bool     cageIntact =
+          (pos.pieces(attacker, PAWN) & FortressConfig::barrierPawns)
+            == FortressConfig::barrierPawns
+          && popcount(pos.pieces(trappedC, ROOK) & cage) == FortressConfig::trappedR
+          && popcount(pos.pieces(trappedC, KNIGHT) & cage) == FortressConfig::trappedN
+          && popcount(pos.pieces(trappedC, CANNON) & cage) == FortressConfig::trappedC;
+
+        if (curPieces == prevPieces && curPawns == prevPawns && cageIntact)
+            ++idlePlies;
+        else
+            idlePlies = 0;
+
+        prevPieces = curPieces;
+        prevPawns  = curPawns;
+
+        // Evaluate once the PV hits 16 consecutive idle plies (and refresh at the
+        // last quiet idle ply) so a horizon capture on the very last PV ply does
+        // not mask a 20+ ply idle shuffling sequence.
+        if (idlePlies >= 16 && !pos.checkers()
+            && (!hasIdleCheck || k + 1 == pvMoves.size() || idlePlies == 16))
+        {
+            if (Bitboard stripMask = FortressConfig::active_strip_mask(pos, trappedC))
+            {
+                Value endV = Eval::evaluate_stripped(network, pos, stripMask);
+                if (endV != VALUE_NONE)
+                {
+                    Value rootEndV = (pos.side_to_move() == rootStm) ? endV : -endV;
+                    Value attEndV  = (attacker == rootStm) ? rootEndV : -rootEndV;
+                    Value attCurV  = (attacker == rootStm) ? v : -v;
+                    int   attEndCp = UCIEngine::to_cp_normalized(attEndV, pos);
+
+                    if (attEndCp <= 100)
+                        result = VALUE_DRAW;
+                    else if (attEndV < attCurV)
+                        result = rootEndV;
+                    else
+                        result = v;
+                    hasIdleCheck = true;
+                }
+            }
+        }
+    }
+
+    for (usize k = played.size(); k > 0; --k)
+        pos.undo_move(played[k - 1]);
+
+    return result;
+}
+
 }  // namespace
 
 void SearchManager::clear() {
@@ -4061,9 +4151,14 @@ void SearchManager::output_pv(Search::Worker&           worker,
 
         const auto& pvMoves = usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv;
 
-        if (isAnalysis && d >= 20 && !rootMoves[i].inexactLower && !rootMoves[i].inexactUpper
-            && is_rp_vs_nca_fortress_pv(pos, pvMoves, v))
-            v = VALUE_DRAW;
+        if (isAnalysis && d >= 20 && !rootMoves[i].inexactLower && !rootMoves[i].inexactUpper)
+        {
+            if (is_rp_vs_nca_fortress_pv(pos, pvMoves, v))
+                v = VALUE_DRAW;
+            else if (FortressConfig::active)
+                v = adjust_trapped_fortress_pv(pos, worker.network[worker.numaAccessToken], pvMoves,
+                                               v);
+        }
 
         std::string pv;
         for (Move m : pvMoves)
