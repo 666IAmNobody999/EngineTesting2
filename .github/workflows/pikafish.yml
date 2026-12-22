@@ -78,6 +78,7 @@ jobs:
           msystem: clang64
           install: >-
             mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-llvm
             mingw-w64-clang-x86_64-llvm-tools
             mingw-w64-clang-x86_64-compiler-rt
             make git
@@ -88,11 +89,57 @@ jobs:
           LLVM_VERSION=22
           curl -s https://apt.llvm.org/llvm.sh | sudo bash -s -- $LLVM_VERSION
           sudo apt install -y libc++-$LLVM_VERSION-dev libc++abi-$LLVM_VERSION-dev libunwind-$LLVM_VERSION-dev \
-                              libclang-rt-$LLVM_VERSION-dev llvm-$LLVM_VERSION
+                              libclang-rt-$LLVM_VERSION-dev llvm-$LLVM_VERSION llvm-$LLVM_VERSION-dev
           # CXXFLAGS/LDFLAGS (not EXTRA*) so that the PGO sub-makes keep libc++
           echo "CXXFLAGS=-stdlib=libc++" >> $GITHUB_ENV
           echo "LDFLAGS=-stdlib=libc++" >> $GITHUB_ENV
           echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> $GITHUB_PATH
+
+      - name: Build selective LLVM obfuscator plugin (license_integrity.cpp only)
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PLUGIN="$(cygpath -m "$(pwd)/hs_obf_pass.dll")"
+            LLVM_IMP="$(ls "$(cygpath -u "$(llvm-config --libdir)")"/libLLVM*.dll.a 2>/dev/null | head -n 1)"
+            if [ -z "$LLVM_IMP" ]; then
+              echo "::warning::libLLVM import library not found; skipping selective LLVM obfuscation."
+              exit 0
+            fi
+            clang++ -shared -O2 -std=c++17 $(llvm-config --cxxflags) -fno-rtti \
+              ../tools/hs_obf_pass.cpp -o "$PLUGIN" "$(cygpath -m "$LLVM_IMP")"
+          else
+            PLUGIN="$(pwd)/hs_obf_pass.so"
+            clang++ -shared -fPIC -O2 -std=c++17 $(llvm-config --cxxflags) -fno-rtti \
+              ../tools/hs_obf_pass.cpp -o "$PLUGIN"
+          fi
+          cat > hs_obf_smoke.cpp << 'EOF'
+          #include <cstdint>
+          #include <cstdio>
+          extern "C" __attribute__((noinline)) uint64_t hs_obf_test(uint64_t x, uint64_t y) {
+              uint64_t acc = x ^ 0x123456789ABCDEF0ULL;
+              for (int i = 0; i < 8; ++i) {
+                  if ((acc ^ y) & 1ULL) acc = (acc + y) ^ (x << 1);
+                  else                  acc = (acc - y) + (x >> 1);
+                  y = (y + 0x9E3779B97F4A7C15ULL) ^ (acc >> 3);
+              }
+              return acc;
+          }
+          int main() {
+              uint64_t r = hs_obf_test(0xCAFEBABE12345678ULL, 0x0F0E0D0C0B0A0908ULL);
+              std::printf("smoke=%llx\n", (unsigned long long)r);
+              return 0;
+          }
+          EOF
+          clang++ -O2 -std=c++17 hs_obf_smoke.cpp -o hs_obf_plain
+          clang++ -O2 -std=c++17 -fpass-plugin="$PLUGIN" hs_obf_smoke.cpp -o hs_obf_obf
+          PLAIN_OUT="$(./hs_obf_plain)"
+          OBF_OUT="$(./hs_obf_obf)"
+          rm -f hs_obf_smoke.cpp hs_obf_plain hs_obf_obf hs_obf_plain.exe hs_obf_obf.exe
+          echo "Plain: $PLAIN_OUT | Obfuscated: $OBF_OUT"
+          if [ "$PLAIN_OUT" != "$OBF_OUT" ]; then
+            echo "::error::LLVM obfuscator smoke test mismatch!"
+            exit 1
+          fi
+          echo "HS_OBF_PLUGIN=$PLUGIN" >> "$GITHUB_ENV"
 
       # GitHub-hosted x86 runners lack AVX-VNNI / AVX-512, so every slice's PGO
       # bench runs under Intel SDE.
@@ -115,7 +162,7 @@ jobs:
       - name: Remove private networks
         if: always()
         shell: bash
-        run: rm -rf pikafish.nnue temp_builds
+        run: rm -rf pikafish.nnue temp_builds hs_obf_pass.dll hs_obf_pass.so
 
       # Artifacts automatically get zipped.
       # To avoid double-zipping, we use the unzipped directory

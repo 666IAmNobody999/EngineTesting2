@@ -527,6 +527,13 @@ ifneq ($(HS_VM_SEED),)
 	CXXFLAGS += -DHS_VM_SEED=0x$(HS_VM_SEED)ULL
 endif
 
+# Optional selective LLVM IR obfuscation plugin (applied ONLY to license_integrity.o,
+# never touching search/evaluate/NNUE hot loops; zero NPS or strength impact).
+ifneq ($(HS_OBF_PLUGIN),)
+	export HS_OBF_PLUGIN
+license_integrity.o: CXXFLAGS += -fpass-plugin=$(HS_OBF_PLUGIN)
+endif
+
 ifeq ($(COMP),)
 	COMP=gcc
 endif
