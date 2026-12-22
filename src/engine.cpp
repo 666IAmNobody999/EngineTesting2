@@ -837,14 +837,19 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "Draw Rule",
       Option("None var None var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin",
-             "None", [](const Option& o) {
+             "None", [this](const Option& o) {
                  using DR = RuleConfig::DrawRule;
-                 RuleConfig::drawRule =
+                 const DR newRule =
                    o == "DrawAsBlackWin"      ? DR::BLACK_WIN
                    : o == "DrawAsRedWin"      ? DR::RED_WIN
                    : o == "DrawRepAsBlackWin" ? DR::REP_BLACK_WIN
                    : o == "DrawRepAsRedWin"   ? DR::REP_RED_WIN
                                                : DR::NONE;
+                 if (newRule != RuleConfig::drawRule)
+                 {
+                     RuleConfig::drawRule = newRule;
+                     search_clear();
+                 }
                  return std::nullopt;
              }));
 
@@ -994,7 +999,12 @@ void Engine::go(Search::LimitsType& limits) {
                                 : SixtyAdvantageCp;
         const int  loCp     = wasSuppressed ? -SixtyHysteresis : 0;
         const int  hiCp     = wasSuppressed ? (SixtyAdvantageCp + SixtyHysteresis) : SixtyAdvantageCp;
-        const bool suppress = r60 >= maxPly - 40 && prevCp >= loCp && prevCp < hiCp;
+        // Never suppress the natural-move limit when DrawAsBlackWin/DrawAsRedWin
+        // turns the 60-move draw into a decisive win/loss.
+        const bool drawRuleWins60 = RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+                                 || RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN;
+        const bool suppress =
+          !drawRuleWins60 && r60 >= maxPly - 40 && prevCp >= loCp && prevCp < hiCp;
 
         RuleConfig::refresh_rule60(r60);
         if (suppress)
@@ -1122,7 +1132,8 @@ void Engine::go(Search::LimitsType& limits) {
                   && ((gameBaseTime <= 60000 && limits.inc[us] < 1000)
                       || (limits.time[us] < 1000 && limits.inc[us] < 1000)));
 
-            if ((analysis || fixedMove || timedGame || limits.ponderMode) && !timeDisallowed
+            if (RuleConfig::drawRule == RuleConfig::DrawRule::NONE
+                && (analysis || fixedMove || timedGame || limits.ponderMode) && !timeDisallowed
                 && CloudEGTB::eligible_material(pos))
             {
                 const bool nearSixty = RuleConfig::rule60Limit < RuleConfig::RULE60_UNLIMITED
@@ -1337,6 +1348,12 @@ void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
 
     const int left = RuleConfig::rule60Limit - pos.rule60_count();
     if (RuleConfig::rule60Limit >= RuleConfig::RULE60_UNLIMITED || left > SixtyWindow || left < 1)
+        return;
+
+    // Under DrawAsBlackWin/DrawAsRedWin the side that wins on a 60-move draw
+    // must never be forced to reset the counter by capturing or offering a piece.
+    if ((RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN && pos.side_to_move() == BLACK)
+        || (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN && pos.side_to_move() == WHITE))
         return;
 
     constexpr int SixtyMinAdvantageCp = 150;

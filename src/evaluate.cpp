@@ -111,7 +111,29 @@ Value scale_evaluation(Value nnue, const Position& pos) {
     // configured limit (2 * limit + 4, i.e. the upstream 244 for rule 120) and the
     // counter is clamped so that a disabled Sixty Move Rule saturates at ~50%
     // instead of running past 100% and flipping the sign.
-    v -= v * std::min(pos.rule60_count(), RuleConfig::rule60KeyCap) / RuleConfig::rule60EvalDiv;
+    // Under DrawAsBlackWin/DrawAsRedWin a high rule60 count favours the draw-winner
+    // instead of pulling both sides toward 0.
+    const int r60 = std::min(pos.rule60_count(), RuleConfig::rule60KeyCap);
+    if (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+        || RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN)
+    {
+        if (RuleConfig::rule60Limit < RuleConfig::RULE60_UNLIMITED && r60 > 0)
+        {
+            const Color drawWinner =
+              RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN ? BLACK : WHITE;
+            const bool usWinsDraw = pos.side_to_move() == drawWinner;
+            if ((usWinsDraw && v < 0) || (!usWinsDraw && v > 0))
+                v -= v * r60 / RuleConfig::rule60EvalDiv;
+            const int half = RuleConfig::rule60Limit / 2;
+            if (r60 > half)
+            {
+                const int bias = (r60 - half) * 3;
+                v += usWinsDraw ? bias : -bias;
+            }
+        }
+    }
+    else
+        v -= v * r60 / RuleConfig::rule60EvalDiv;
 
     // Guarantee that the evaluation does not hit the mate range
     v = std::clamp(v, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);

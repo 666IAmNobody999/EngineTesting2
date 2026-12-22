@@ -141,6 +141,7 @@ void update_correction_history(const Position& pos,
 Value value_draw(usize nodes) { return VALUE_DRAW - 1 + Value(nodes & 0x2); }
 Value value_to_tt(Value v, int ply);
 Value value_from_tt(Value v, int ply, int r60c);
+bool  is_r60_draw_rule_mate(Value v, int ply, int r60c);
 void  update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus);
 void  update_quiet_histories(
   const Position& pos, Stack* ss, Search::Worker& workerThread, Move move, int bonus);
@@ -2154,13 +2155,25 @@ Value Search::Worker::search(
         {
             assert(result != VALUE_DRAW);
 
+            const Color drawWinner =
+              (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+               || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
+                ? BLACK
+              : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
+                 || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
+                ? WHITE
+                : COLOR_NB;
+
             // 2 fold result is mate for us, the only chance for the opponent is to get a draw
             // We can guarantee to get at least a draw score during searching for that line
             if (result > VALUE_DRAW)
-                alpha = std::max(alpha, VALUE_DRAW - 1);
+            {
+                if (drawWinner != ~pos.side_to_move())
+                    alpha = std::max(alpha, VALUE_DRAW - 1);
+            }
             // 2 fold result is mated for us, the only chance for us is to get a draw
             // We can guarantee to get no more than a draw score during searching for that line
-            else
+            else if (drawWinner != pos.side_to_move())
                 beta = std::min(beta, VALUE_DRAW + 1);
         }
 
@@ -3121,12 +3134,16 @@ moves_loop:  // When in check, search starts here
     // Step 24. Write gathered information in transposition table. Note that the
     // static evaluation is saved as it was before correction history.
     if (!excludedMove && !(rootNode && pvIdx))
-        ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
-                       bestValue >= beta    ? BOUND_LOWER
+    {
+        const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
+        ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply), ss->ttPv,
+                       skipR60Mate          ? BOUND_NONE
+                       : bestValue >= beta  ? BOUND_LOWER
                        : PvNode && bestMove ? BOUND_EXACT
                                             : BOUND_UPPER,
                        moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
                        unadjustedStaticEval, tt.generation());
+    }
 
     // Adjust correction history if the best move is not a capture and
     // the error direction matches whether we are above/below bounds.
@@ -3196,13 +3213,25 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     {
         assert(result != VALUE_DRAW);
 
+        const Color drawWinner =
+          (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+           || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
+            ? BLACK
+          : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
+             || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
+            ? WHITE
+            : COLOR_NB;
+
         // 2 fold result is mate for us, the only chance for the opponent is to get a draw
         // We can guarantee to get at least a draw score during searching for that line
         if (result > VALUE_DRAW)
-            alpha = std::max(alpha, VALUE_DRAW);
+        {
+            if (drawWinner != ~pos.side_to_move())
+                alpha = std::max(alpha, VALUE_DRAW);
+        }
         // 2 fold result is mated for us, the only chance for us is to get a draw
         // We can guarantee to get no more than a draw score during searching for that line
-        else
+        else if (drawWinner != pos.side_to_move())
             beta = std::min(beta, VALUE_DRAW);
 
         if (alpha >= beta)
@@ -3389,9 +3418,10 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 10. Save gathered info in transposition table. The static evaluation
     // is saved as it was before adjustment by correction history.
-    ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv,
-                   bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
-                   unadjustedStaticEval, tt.generation());
+    const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
+    ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply), ttData.is_pv,
+                   skipR60Mate ? BOUND_NONE : (bestValue >= beta ? BOUND_LOWER : BOUND_UPPER),
+                   DEPTH_QS, bestMove, unadjustedStaticEval, tt.generation());
 
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);
@@ -3522,6 +3552,18 @@ namespace {
 // "plies to mate from the current position". Standard scores are unchanged.
 // The function is called before storing a value in the transposition table.
 Value value_to_tt(Value v, int ply) { return is_win(v) ? v + ply : is_loss(v) ? v - ply : v; }
+
+// Returns true when a decisive score under DrawAsBlackWin/DrawAsRedWin could only
+// have been reached at or past the 60-move natural limit. Such scores depend on
+// rule60_count() (not part of the TT key) and must not be stored in TT to prevent
+// false mate cutoffs on lower-rule60 paths.
+bool is_r60_draw_rule_mate(Value v, int ply, int r60c) {
+    if ((RuleConfig::drawRule != RuleConfig::DrawRule::BLACK_WIN
+         && RuleConfig::drawRule != RuleConfig::DrawRule::RED_WIN)
+        || !is_decisive(v) || RuleConfig::rule60Limit >= RuleConfig::RULE60_UNLIMITED)
+        return false;
+    return r60c + (VALUE_MATE - std::abs(v) - ply) >= RuleConfig::rule60Limit;
+}
 
 
 // Inverse of value_to_tt(): it adjusts a mate score from the transposition
@@ -4163,7 +4205,8 @@ void SearchManager::output_pv(Search::Worker&           worker,
 
         const auto& pvMoves = usePreviousScore ? rootMoves[i].previousPV : rootMoves[i].pv;
 
-        if (isAnalysis && d >= 20 && !rootMoves[i].inexactLower && !rootMoves[i].inexactUpper)
+        if (isAnalysis && d >= 20 && RuleConfig::drawRule == RuleConfig::DrawRule::NONE
+            && !rootMoves[i].inexactLower && !rootMoves[i].inexactUpper)
         {
             if (is_rp_vs_nca_fortress_pv(pos, pvMoves, v))
                 v = VALUE_DRAW;
