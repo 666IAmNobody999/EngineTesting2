@@ -1459,7 +1459,9 @@ void Engine::wait_for_search_finished() const {
 
 std::optional<PositionSetError> Engine::set_position(const std::string&              fen,
                                                      const std::vector<std::string>& moves) {
-    if (!HuanShen::LicenseGuard::ok())
+    constexpr std::uint64_t kPosChallenge = 0x5C9E'71A3'4B28'D61FULL;
+    if (HuanShen::LicenseGuard::vm_challenge(kPosChallenge, 1)
+        != HuanShen::LicenseGuard::vm_expected(kPosChallenge, 1))
         HWIDLock::is_authorized(std::string(options["License Key"]), nullptr, false);
     // Drop the old state and create a new one
     lastFen   = fen;

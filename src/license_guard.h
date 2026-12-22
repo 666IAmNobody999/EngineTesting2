@@ -138,13 +138,33 @@ void grant(std::uint64_t seed,
            std::uint64_t crypto_zero_proof = 0,
            std::uint64_t hwid_zero_proof   = 0);
 
-// 撤销授权时清空并重置堆会话 Vault
+// 撤销授权时清空并重置堆会话 Vault (含加密快取槽)
 void revoke();
 
-// 通过内置字节码虚拟机校验三个独立通道 (含 .text 完整性与反 Hook 折叠)
-bool ok();
-bool ok_secondary();
-bool ok_tertiary();
+// 编译期计算 64-bit 挑战期望回应 (每个调用点传入不同编译期 nonce, 彻底杜绝 mov al,1; ret 秒杀)
+HS_ALWAYS_INLINE constexpr std::uint64_t vm_expected(std::uint64_t challenge, int channel) {
+    std::uint64_t z = challenge ^ (0x9E3779B97F4A7C15ULL * std::uint64_t(channel + 3))
+                    ^ 0x6A09E667F3BCC908ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+// 通过内置加密字节码虚拟机执行挑战-回应校验 (含 .text 完整性与反 Hook 折叠, 非 bool 返回)
+std::uint64_t vm_challenge(std::uint64_t challenge, int channel);
+
+// 堆加密快取的虚拟机挑战-回应校验与写入 (彻底废除 .data 明文 AuthCache)
+std::uint64_t vm_verify_cache(std::uint64_t challenge,
+                              std::uint64_t key_hash,
+                              std::uint32_t today,
+                              std::string*  out_msg);
+void          vm_store_cache(std::uint64_t      key_hash,
+                             std::uint32_t      today,
+                             const std::string& msg);
+
+// 每次 go 搜索前于 Worker::start_searching() 调用一次 (绝不进入搜索热循环):
+// 正常授权且 .text 完整时严格返回 0; 被绕过或打补丁时返回非零 64-bit 毒化偏移
+std::uint64_t vm_search_delta(std::uint64_t pos_key);
 
 // 隐蔽暗桩 1 (时间管理): 授权正常恒为 1.0 (零损失); 被绕过/篡改时在 0.28~0.54 间平滑漂移
 double stealth_time_factor(std::uint64_t pos_key);

@@ -605,32 +605,44 @@ inline bool& pgo_bench_active() {
 }
 #endif
 
-struct AuthCache {
-    std::string key;
-    uint32_t    day = 0;
-    bool        ok  = false;
-    std::string msg;
-};
+HS_ALWAYS_INLINE uint64_t hash_license_key_str(const std::string& key) {
+    uint64_t h = 0xCBF29CE484222325ULL ^ uint64_t(key.size());
+    for (unsigned char c : key)
+    {
+        h ^= uint64_t(c);
+        h *= 0x100000001B3ULL;
+    }
+    return mix64(h);
+}
 
 HS_ALWAYS_INLINE bool verify_cached(const std::string& key, std::string* msg) {
-    static AuthCache cache;
-    const uint32_t   today = get_current_yyyymmdd();
-    if (cache.ok && cache.key == key && cache.day == today && HuanShen::LicenseGuard::ok()
-        && HuanShen::LicenseGuard::ok_secondary() && HuanShen::LicenseGuard::ok_tertiary())
+    const uint32_t today = get_current_yyyymmdd();
+    const uint64_t kh    = hash_license_key_str(key);
+
+    // v11: 快取完全迁入堆随机偏移加密 SessionVault, 彻底废除 .data 明文 AuthCache;
+    // 每次查验改以 64-bit 挑战-回应比对, 杜绝 mov al,1; ret 单点秒杀
+    constexpr uint64_t kCacheChallenge = 0x4E81'C3B9'2A75'6D0FULL;
+    if (HuanShen::LicenseGuard::vm_verify_cache(kCacheChallenge, kh, today, msg)
+        == HuanShen::LicenseGuard::vm_expected(kCacheChallenge, 4))
     {
-        if (msg)
-            *msg = cache.msg;
         return true;
     }
-    std::string m;
-    const bool  ok = verify_license_key(key, &m);
-    if (ok && HuanShen::LicenseGuard::ok() && HuanShen::LicenseGuard::ok_secondary()
-        && HuanShen::LicenseGuard::ok_tertiary())
+
+    std::string        m;
+    const bool         ok  = verify_license_key(key, &m);
+    constexpr uint64_t kC1 = 0x91B4'2E73'F05A'8C1DULL;
+    constexpr uint64_t kC2 = 0x3D6F'82C1'A94E'57B3ULL;
+    constexpr uint64_t kC3 = 0xE728'5B94'1C63'D0A9ULL;
+    const uint64_t     r1  = HuanShen::LicenseGuard::vm_challenge(kC1, 1);
+    const uint64_t     r2  = HuanShen::LicenseGuard::vm_challenge(kC2, 2);
+    const uint64_t     r3  = HuanShen::LicenseGuard::vm_challenge(kC3, 3);
+    const uint64_t     diff =
+      (r1 ^ HuanShen::LicenseGuard::vm_expected(kC1, 1))
+      | (r2 ^ HuanShen::LicenseGuard::vm_expected(kC2, 2))
+      | (r3 ^ HuanShen::LicenseGuard::vm_expected(kC3, 3));
+    if (ok && diff == 0)
     {
-        cache.key = key;
-        cache.day = today;
-        cache.ok  = true;
-        cache.msg = m;
+        HuanShen::LicenseGuard::vm_store_cache(kh, today, m);
         if (msg)
             *msg = m;
         return true;
