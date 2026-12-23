@@ -66,11 +66,28 @@ DEFINE_BUILD(x86_64_avxvnni)
 DEFINE_BUILD(x86_64_avx512)
 DEFINE_BUILD(x86_64_vnni512)
 DEFINE_BUILD(x86_64_avx512icl)
+DEFINE_BUILD(x86_64_znver5)
 
 // AMD Excavator (family 15h) and Zen/Zen+/Zen2 (family 17h) implement pdep/pext via microcode.
 static bool has_slow_bmi2() {
     return __builtin_cpu_is("amd")
         && (__builtin_cpu_is("bdver4") || __builtin_cpu_is("znver1") || __builtin_cpu_is("znver2"));
+}
+
+// AMD Zen 5+ (Family 0x1A, e.g. Ryzen 9000 / 9950X / EPYC Turin) with full-width 512-bit execution.
+static bool is_amd_zen5_or_newer() {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx))
+        return false;
+    // "AuthenticAMD"
+    if (ebx != 0x68747541u || edx != 0x69746e65u || ecx != 0x444d4163u)
+        return false;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx))
+        return false;
+    unsigned baseFamily = (eax >> 8) & 0xFu;
+    unsigned extFamily  = (eax >> 20) & 0xFFu;
+    unsigned family     = baseFamily == 0xFu ? baseFamily + extFamily : baseFamily;
+    return family >= 0x1Au;
 }
 
 struct CpuFeatures {
@@ -92,6 +109,7 @@ struct CpuFeatures {
     bool gfni;             // Galois Field instructions
     bool vaes;             // AES instructions (AVX512 variant)
     bool avxvnni;          // AVX-VNNI (non-512 dot product instructions)
+    bool znver5Extra;      // FMA, F16C, MOVBE, LZCNT, ADX, PRFCHW for Zen 5 slice
 };
 
 
@@ -130,6 +148,12 @@ static CpuFeatures query_cpu_features() {
       .gfni            = (bool) __builtin_cpu_supports("gfni"),
       .vaes            = avx2 && cpuid_bit(7, 0, 2, 9),  // CPUID.(7,0):ECX[9]
       .avxvnni         = avx2 && cpuid_bit(7, 1, 0, 4),  // CPUID.(7,1):EAX[4]
+      .znver5Extra     = avx2 && cpuid_bit(1, 0, 2, 12)  // FMA:    CPUID.1:ECX[12]
+                      && cpuid_bit(1, 0, 2, 29)          // F16C:   CPUID.1:ECX[29]
+                      && cpuid_bit(1, 0, 2, 22)          // MOVBE:  CPUID.1:ECX[22]
+                      && cpuid_bit(7, 0, 1, 19)          // ADX:    CPUID.(7,0):EBX[19]
+                      && cpuid_bit(0x80000001u, 0, 2, 5) // LZCNT:  CPUID.80000001:ECX[5]
+                      && cpuid_bit(0x80000001u, 0, 2, 8),// PRFCHW: CPUID.80000001:ECX[8]
     };
 }
 
@@ -166,6 +190,9 @@ static int dispatch(const CpuFeatures& f, int argc, char* argv[]) {
         || !f.vaes             //
     )
         return entry_x86_64_vnni512(argc, argv);
+
+    if (f.znver5Extra && is_amd_zen5_or_newer())
+        return entry_x86_64_znver5(argc, argv);
 
     return entry_x86_64_avx512icl(argc, argv);
 }

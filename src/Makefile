@@ -158,7 +158,7 @@ endif
 # explicitly check for the list of supported architectures (as listed with make help),
 # the user can override with `make ARCH=x86-64-avx512icl SUPPORTED_ARCH=true`
 ifeq ($(ARCH), $(filter $(ARCH), \
-                 x86-64-universal x86-64-avx512icl x86-64-vnni512 x86-64-avx512 x86-64-avxvnni \
+                 x86-64-universal x86-64-znver5 x86-64-avx512icl x86-64-vnni512 x86-64-avx512 x86-64-avxvnni \
                  x86-64-bmi2 x86-64-avx2 x86-64-sse41-popcnt x86-64-modern x86-64-ssse3 x86-64-sse3-popcnt \
                  x86-64 x86-32-sse41-popcnt x86-32-sse2 x86-32 ppc-64 ppc-64-altivec ppc-64-vsx ppc-32 e2k \
                  armv7 armv7-neon armv8 armv8-dotprod arm64-universal apple-silicon general-64 general-32 riscv64 \
@@ -192,6 +192,7 @@ avxvnni = no
 avx512 = no
 vnni512 = no
 avx512icl = no
+znver5 = no
 altivec = no
 vsx = no
 neon = no
@@ -330,6 +331,20 @@ ifeq ($(findstring -avx512icl,$(ARCH)),-avx512icl)
 	avx512 = yes
 	vnni512 = yes
 	avx512icl = yes
+endif
+
+ifeq ($(findstring -znver5,$(ARCH)),-znver5)
+	popcnt = yes
+	sse = yes
+	sse2 = yes
+	ssse3 = yes
+	sse41 = yes
+	avx2 = yes
+	pext = yes
+	avx512 = yes
+	vnni512 = yes
+	avx512icl = yes
+	znver5 = yes
 endif
 
 ifeq ($(sse),yes)
@@ -871,6 +886,12 @@ ifeq ($(avx512icl),yes)
 	endif
 endif
 
+ifeq ($(znver5),yes)
+	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
+		CXXFLAGS += -mtune=znver5 -mprefer-vector-width=512 -mfma -mf16c -mmovbe -mlzcnt -madx -mprfchw
+	endif
+endif
+
 ifeq ($(sse41),yes)
 	CXXFLAGS += -DUSE_SSE41
 	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
@@ -1089,6 +1110,7 @@ help:
 	echo "" && \
 	echo "native                  > select the best architecture for the host processor (default)" && \
 	echo "x86-64-universal        > x86 64-bit with automatic runtime selection of the best architecture" && \
+	echo "x86-64-znver5           > x86 64-bit dedicated AMD Zen 5 (9950X etc., AVX-512ICL + znver5 tuning)" && \
 	echo "x86-64-avx512icl        > x86 64-bit with minimum avx512 support of Intel Ice Lake or AMD Zen 4" && \
 	echo "x86-64-vnni512          > x86 64-bit with vnni 512bit support" && \
 	echo "x86-64-avx512           > x86 64-bit with avx512 support" && \
@@ -1328,6 +1350,7 @@ config-sanity: net
 	echo "avx512: '$(avx512)'" && \
 	echo "vnni512: '$(vnni512)'" && \
 	echo "avx512icl: '$(avx512icl)'" && \
+	echo "znver5: '$(znver5)'" && \
 	echo "altivec: '$(altivec)'" && \
 	echo "vsx: '$(vsx)'" && \
 	echo "neon: '$(neon)'" && \
@@ -1365,6 +1388,7 @@ config-sanity: net
 	(test "$(avx512)" = "yes" || test "$(avx512)" = "no") && \
 	(test "$(vnni512)" = "yes" || test "$(vnni512)" = "no") && \
 	(test "$(avx512icl)" = "yes" || test "$(avx512icl)" = "no") && \
+	(test "$(znver5)" = "yes" || test "$(znver5)" = "no") && \
 	(test "$(altivec)" = "yes" || test "$(altivec)" = "no") && \
 	(test "$(vsx)" = "yes" || test "$(vsx)" = "no") && \
 	(test "$(neon)" = "yes" || test "$(neon)" = "no") && \
@@ -1474,7 +1498,8 @@ NET_SENTINEL         := $(TEMP_DIR)/.net-done
 
 ifeq ($(arch),x86_64)
   UNIVERSAL_ARCHES := x86-64 x86-64-sse41-popcnt x86-64-avx2 x86-64-bmi2 \
-                      x86-64-avxvnni x86-64-avx512 x86-64-vnni512 x86-64-avx512icl
+                      x86-64-avxvnni x86-64-avx512 x86-64-vnni512 x86-64-avx512icl \
+                      x86-64-znver5
   UNIVERSAL_ENTRY_OBJ  := $(TEMP_DIR)/entry_x86.o
   UNIVERSAL_ENTRY_SRC  := $(UNIVERSAL_SRC_DIR)/entry_x86.cpp
   BASELINE_ARCH := x86-64
