@@ -78,6 +78,7 @@ class Network {
 
     void load_external(const std::filesystem::path&, const std::filesystem::path&, EvalFile&);
     void load_internal(const std::filesystem::path&, EvalFile&);
+    bool is_initialized() const { return initialized; }
 
    private:
     void initialize();

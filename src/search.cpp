@@ -199,17 +199,11 @@ void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
 
-    // v11 虚拟机数据依赖自校验 (每次 go 仅在搜索前调用 1 次, 绝不进入搜索热循环, 零算速损耗):
-    // 授权有效且 .text 未篡改时 vmDelta 恒为 0, reductions[] 维持 100% 原值;
-    // 若被绕过授权或对 .text 打补丁, vmDelta 非零, 静默畸变折减表使破解版搜索棋力崩溃
-    if (const std::uint64_t vmDelta =
-          HuanShen::LicenseGuard::vm_search_delta(std::uint64_t(rootPos.key())))
-    {
-        const int skew = int((vmDelta & 0x3Fu) + 32u);
-        for (usize i = 1; i < reductions.size(); ++i)
-            reductions[i] =
-              int((1713 + skew * 18) / 100.0 * std::log(i)) ^ int((vmDelta >> (i & 31)) & 0x1Fu);
-    }
+    // v15 虚拟机数据流耦合 LMR 折减表初始化 (每次 go 仅在搜索前调用 1 次, 绝不进入搜索热循环, 零算速损耗):
+    // 授权有效且 .text 未篡改时逐位精确写入原版 int(1713/100.0 * log(i));
+    // 若被绕过授权、打补丁或用 ret 桩跳过, reductions[] 静默畸变或全零, 搜索棋力崩溃
+    HuanShen::LicenseGuard::vm_init_reductions(
+      reductions.data(), reductions.size(), std::uint64_t(rootPos.key()));
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -2071,8 +2065,8 @@ void Search::Worker::clear() {
         for (auto& h : to)
             h.fill(7);
 
-    for (usize i = 1; i < reductions.size(); ++i)
-        reductions[i] = int(1713 / 100.0 * std::log(i));
+    // v15: reductions[] 由 Worker::start_searching() 经 LicenseGuard::vm_init_reductions() 填充
+    reductions.fill(0);
 
     refreshTable.clear(network[numaAccessToken]);
 }

@@ -191,7 +191,7 @@ void Network::verify(const std::function<void(std::string_view)>& f,
     if (evalfilePath.empty())
         evalfilePath = evalFile.defaultName;
 
-    if (evalFile.current != evalfilePath)
+    if (!initialized || evalFile.current != evalfilePath)
     {
         if (f)
         {

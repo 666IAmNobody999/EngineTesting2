@@ -127,18 +127,20 @@ struct alignas(8) SealBlock {
 };
 
 // 由 license_integrity.cpp 提供的底层实现 (避免在公共头文件引入 windows.h)
-std::uint64_t runtime_env_anomaly(bool full_scan);
-std::uint64_t runtime_text_delta(bool force_full_rehash);
+// v15: 彻底移除独立导出的 runtime_text_delta() 与 runtime_env_anomaly(),
+// 消灭单点 `xor eax, eax; ret` 补丁目标; 所有 .text 完整性与反除错/反 Frida 检查
+// 全部强内联至 LLVM 混淆后的核心通道内。
 bool          is_binary_sealed();
 bool          is_embedded_net_encrypted();
 void          register_probe_fn(const void* fn_ptr);
 
-// 授权验证通过时写入受虚拟机与 .text 完整性绑定的堆会话 Vault
-void grant(std::uint64_t seed,
-           std::uint64_t crypto_zero_proof = 0,
-           std::uint64_t hwid_zero_proof   = 0);
+// 授权验证通过时写入受虚拟机与 .text 完整性绑定的堆会话 Vault,
+// 并签发每进程随机 64-bit 会话票据 (未通过自检时返回 0)
+std::uint64_t grant(std::uint64_t seed,
+                    std::uint64_t crypto_zero_proof = 0,
+                    std::uint64_t hwid_zero_proof   = 0);
 
-// 撤销授权时清空并重置堆会话 Vault (含加密快取槽)
+// 撤销授权时清空并重置堆会话 Vault (含加密快取槽与会话票据)
 void revoke();
 
 // v12: 运行期动态挑战生成 (混入调用点盐值 + 运行期数据/栈地址, 杜绝编译期常量折叠)
@@ -154,10 +156,13 @@ HS_ALWAYS_INLINE std::uint64_t vm_runtime_nonce(std::uint64_t site_salt,
     return z ^ (z >> 31);
 }
 
-// v12: 运行期计算 64-bit 挑战期望回应 (移除 constexpr 并加优化屏障,
-// 彻底消灭二进制中可被 mov rax, MAGIC; ret 静态秒杀的固定魔数)
-HS_ALWAYS_INLINE std::uint64_t vm_expected(std::uint64_t challenge, int channel) {
-    std::uint64_t z = challenge ^ (0x9E3779B97F4A7C15ULL * std::uint64_t(channel + 3))
+// v15: 会话票据绑定的 64-bit 挑战期望回应 (彻底消除仅依赖 (challenge, channel) 的静态公式泄露;
+// ticket 由 grant() 在真实通过授权与 .text 完整性后随机签发, 不传入 vm_challenge() 参数)
+HS_ALWAYS_INLINE std::uint64_t vm_bind_expected(std::uint64_t ticket,
+                                                std::uint64_t challenge,
+                                                int           channel) {
+    std::uint64_t z = challenge ^ ticket
+                    ^ (0x9E3779B97F4A7C15ULL * std::uint64_t(channel + 3))
                     ^ 0x6A09E667F3BCC908ULL;
 #if defined(__GNUC__) || defined(__clang__)
     __asm__ __volatile__("" : "+r"(z));
@@ -167,7 +172,7 @@ HS_ALWAYS_INLINE std::uint64_t vm_expected(std::uint64_t challenge, int channel)
     return z ^ (z >> 31);
 }
 
-// 通过内置加密字节码虚拟机执行挑战-回应校验 (含 .text 完整性与反 Hook 折叠, 非 bool 返回)
+// 通过内置加密字节码虚拟机执行挑战-回应校验 (含 .text 完整性、反 Hook 与会话票据折叠, 非 bool 返回)
 std::uint64_t vm_challenge(std::uint64_t challenge, int channel);
 
 // 堆加密快取的虚拟机挑战-回应校验与写入 (彻底废除 .data 明文 AuthCache)
@@ -179,9 +184,11 @@ void          vm_store_cache(std::uint64_t      key_hash,
                              std::uint32_t      today,
                              const std::string& msg);
 
-// 每次 go 搜索前于 Worker::start_searching() 调用一次 (绝不进入搜索热循环):
-// 正常授权且 .text 完整时严格返回 0; 被绕过或打补丁时返回非零 64-bit 毒化偏移
-std::uint64_t vm_search_delta(std::uint64_t pos_key);
+// v15: 数据流耦合的 LMR 折减表初始化 (每次 go 搜索前于 Worker::start_searching() 调用一次,
+// 绝不进入搜索热循环, 零 K 值/算速/棋力损耗):
+// 正常授权且 .text 完整时逐位精确写入原版 int(1713/100.0 * log(i));
+// 被绕过或打补丁时静默畸变; 若被 ret 桩跳过则折减表全零导致搜索崩溃
+void vm_init_reductions(int* out_reductions, std::size_t count, std::uint64_t pos_key);
 
 // 隐蔽暗桩 1 (时间管理): 授权正常恒为 1.0 (零损失); 被绕过/篡改时在 0.28~0.54 间平滑漂移
 double stealth_time_factor(std::uint64_t pos_key);

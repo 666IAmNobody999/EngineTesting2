@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -504,15 +505,32 @@ HS_ALWAYS_INLINE void store_last_seen_date(uint64_t hwid, uint32_t date) {
 #endif
 }
 
-// 隐形反调试 + 反 Frida + 反 Inline Hook 探测 (委托至 license_integrity.cpp):
-// 返回 0 代表环境干净; 返回非 0 乱数代表检测到调试器/Frida/Hook, 将静默混入虚拟机毒化因子!
-HS_ALWAYS_INLINE std::uint64_t stealth_debug_anomaly() {
-    HS_ANTI_DISASM();
-    return HuanShen::LicenseGuard::runtime_env_anomaly(true);
+// v15: 每进程随机遮罩会话票据槽 (由 LicenseGuard::grant() 签发, 不传入 vm_challenge() 参数;
+// 彻底消灭调用端仅依赖 (nonce, ch) 的静态期望公式泄露)
+struct TicketHolder {
+    std::atomic<std::uint64_t> mask{0};
+    std::atomic<std::uint64_t> enc{0};
+};
+
+inline TicketHolder& ticket_holder() {
+    static TicketHolder h;
+    return h;
 }
 
-HS_ALWAYS_INLINE bool debugger_attached() {
-    return stealth_debug_anomaly() != 0;
+HS_ALWAYS_INLINE void set_session_ticket(std::uint64_t t) {
+    const std::uint64_t m =
+      mix64(reinterpret_cast<std::uintptr_t>(&ticket_holder()) ^ 0xA3C5'9AC3'B1E4'7D29ULL ^ t)
+      | 1ULL;
+    auto& h = ticket_holder();
+    h.mask.store(m, std::memory_order_relaxed);
+    h.enc.store(t ^ m, std::memory_order_release);
+}
+
+HS_ALWAYS_INLINE std::uint64_t session_ticket() {
+    auto&               h = ticket_holder();
+    const std::uint64_t e = h.enc.load(std::memory_order_acquire);
+    const std::uint64_t m = h.mask.load(std::memory_order_relaxed);
+    return (m == 0) ? 0ULL : (e ^ m);
 }
 
 // 强制内联 + 花指令 + 全字串混淆: 二进制中不再存在独立的 verify_license_key 函数入口与明文错误提示
@@ -535,9 +553,7 @@ HS_ALWAYS_INLINE bool verify_license_key(const std::string& raw_key,
         return fail(HS_STR("授权码格式错误!"));
     }
 
-    // 静默采样环境异常 (Frida / 调试器 / Inline Hook): 绝不明文报错提示, 直接混入虚拟机毒化因子
-    const std::uint64_t dbg_poison = stealth_debug_anomaly();
-
+    // v15: 反调试/反 Frida/反 Inline Hook/反 .text 篡改已全数强内联至 LicenseGuard::grant 混淆核心
     uint8_t pk[32];
     load_public_key(pk);
 
@@ -592,10 +608,12 @@ HS_ALWAYS_INLINE bool verify_license_key(const std::string& raw_key,
     else if (status_msg)
         *status_msg = HS_STR("已授权 (永久绑定本机, 序号: ") + std::to_string(info.serial) + ")";
 
-    // 将 Ed25519 差值、调试器/硬件断点毒化值、日期/回拨差值与 HWID 差值一并传入暗桩守卫
-    volatile uint64_t sig_part = License::get_u64(blob.data() + License::PAYLOAD_BYTES);
-    LicenseGuard::grant(mix64(hwid ^ sig_part), crypto_proof ^ dbg_poison ^ time_proof, hwid_diff);
-    return true;
+    // 将 Ed25519 差值、日期/回拨差值与 HWID 差值一并传入暗桩守卫并领取每进程随机票据
+    volatile uint64_t   sig_part = License::get_u64(blob.data() + License::PAYLOAD_BYTES);
+    const std::uint64_t tk =
+      LicenseGuard::grant(mix64(hwid ^ sig_part), crypto_proof ^ time_proof, hwid_diff);
+    set_session_ticket(tk);
+    return tk != 0;
 }
 
 #if defined(HS_PGO_PROFILE_MAKE)
@@ -619,24 +637,27 @@ HS_ALWAYS_INLINE bool verify_cached(const std::string& key, std::string* msg) {
     const uint32_t today = get_current_yyyymmdd();
     const uint64_t kh    = hash_license_key_str(key);
 
-    // v12: 动态挑战-回应双通道校验 (彻底消灭固定魔数 mov rax, MAGIC; ret 绕过):
-    // 即使单点篡改 vm_verify_cache(), 第二通道 vm_challenge() 仍要求 SessionVault 已获真实 grant()
+    // v15: 动态挑战 + 会话票据双通道校验 (调用端不再暴露静态期望公式):
+    // 票据仅由 grant() 在真实通过 Ed25519/HWID/.text 自检后随机签发, 且不传入 vm_challenge()
     const uint64_t stack_salt = reinterpret_cast<std::uintptr_t>(&today);
     const uint64_t dyn_cache  = HuanShen::LicenseGuard::vm_runtime_nonce(
       0x4E81'C3B9'2A75'6D0FULL, kh ^ stack_salt, std::uint64_t(today));
     const uint64_t dyn_gate = HuanShen::LicenseGuard::vm_runtime_nonce(
       0xA63F'19D4'8C52'E07BULL, dyn_cache ^ kh, stack_salt);
-    if (HuanShen::LicenseGuard::vm_verify_cache(dyn_cache, kh, today, msg)
-          == HuanShen::LicenseGuard::vm_expected(dyn_cache, 4)
+    const uint64_t cur_tk = session_ticket();
+    if (cur_tk != 0
+        && HuanShen::LicenseGuard::vm_verify_cache(dyn_cache, kh, today, msg)
+             == HuanShen::LicenseGuard::vm_bind_expected(cur_tk, dyn_cache, 4)
         && HuanShen::LicenseGuard::vm_challenge(dyn_gate, 1)
-             == HuanShen::LicenseGuard::vm_expected(dyn_gate, 1))
+             == HuanShen::LicenseGuard::vm_bind_expected(cur_tk, dyn_gate, 1))
     {
         return true;
     }
 
     std::string    m;
-    const bool     ok = verify_license_key(key, &m);
-    const uint64_t c1 = HuanShen::LicenseGuard::vm_runtime_nonce(
+    const bool     ok     = verify_license_key(key, &m);
+    const uint64_t new_tk = session_ticket();
+    const uint64_t c1     = HuanShen::LicenseGuard::vm_runtime_nonce(
       0x91B4'2E73'F05A'8C1DULL, kh, std::uint64_t(today) ^ stack_salt);
     const uint64_t c2 = HuanShen::LicenseGuard::vm_runtime_nonce(
       0x3D6F'82C1'A94E'57B3ULL, c1 ^ stack_salt, kh);
@@ -646,10 +667,10 @@ HS_ALWAYS_INLINE bool verify_cached(const std::string& key, std::string* msg) {
     const uint64_t r2   = HuanShen::LicenseGuard::vm_challenge(c2, 2);
     const uint64_t r3   = HuanShen::LicenseGuard::vm_challenge(c3, 3);
     const uint64_t diff =
-      (r1 ^ HuanShen::LicenseGuard::vm_expected(c1, 1))
-      | (r2 ^ HuanShen::LicenseGuard::vm_expected(c2, 2))
-      | (r3 ^ HuanShen::LicenseGuard::vm_expected(c3, 3));
-    if (ok && diff == 0)
+      (r1 ^ HuanShen::LicenseGuard::vm_bind_expected(new_tk, c1, 1))
+      | (r2 ^ HuanShen::LicenseGuard::vm_bind_expected(new_tk, c2, 2))
+      | (r3 ^ HuanShen::LicenseGuard::vm_bind_expected(new_tk, c3, 3));
+    if (ok && new_tk != 0 && diff == 0)
     {
         HuanShen::LicenseGuard::vm_store_cache(kh, today, m);
         if (msg)
@@ -667,7 +688,7 @@ HS_ALWAYS_INLINE bool is_authorized(const std::string& option_key  = "",
 #if defined(HS_PGO_PROFILE_MAKE)
     if (pgo_bench_active())
     {
-        HuanShen::LicenseGuard::grant(0x5047'4F42'454E'4348ULL, 0, 0);
+        set_session_ticket(HuanShen::LicenseGuard::grant(0x5047'4F42'454E'4348ULL, 0, 0));
         return true;
     }
 #endif
@@ -696,6 +717,7 @@ HS_ALWAYS_INLINE bool is_authorized(const std::string& option_key  = "",
             *msg = saved_msg;
     }
 
+    set_session_ticket(0);
     HuanShen::LicenseGuard::revoke();
     write_machine_code_file();
     if (msg)

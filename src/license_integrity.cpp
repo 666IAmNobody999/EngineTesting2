@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <new>
@@ -544,6 +545,8 @@ struct SessionVault {
     std::mutex                 mtx;
     std::uint64_t              seed_mask{0};
     std::uint64_t              enc_seed{0};
+    std::uint64_t              ticket_mask{0};
+    std::uint64_t              enc_ticket{0};
     std::uint64_t              slot_mask[3]{0, 0, 0};
     std::uint64_t              enc_tag[3]{0, 0, 0};
     std::uint64_t              cache_mask{0};
@@ -582,9 +585,11 @@ SessionVault* get_vault() {
                                    std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(v->mtx);
-            v->epoch     = 1;
-            v->seed_mask = next_vault_mask(v->epoch, 0x101ULL);
-            v->enc_seed  = v->seed_mask;  // active_seed == 0
+            v->epoch       = 1;
+            v->seed_mask   = next_vault_mask(v->epoch, 0x101ULL);
+            v->enc_seed    = v->seed_mask;  // active_seed == 0
+            v->ticket_mask = next_vault_mask(v->epoch, 0x177ULL);
+            v->enc_ticket  = v->ticket_mask;  // active_ticket == 0
             for (int i = 0; i < 3; ++i)
             {
                 v->slot_mask[i] = next_vault_mask(v->epoch, 0x200ULL + std::uint64_t(i));
@@ -597,15 +602,15 @@ SessionVault* get_vault() {
             v->cached_msg.clear();
         }
 
-        // 初始化自身关键函式探针 (全部覆盖 v13 虚拟机挑战、自校验与环境巡检入口)
+        // 初始化自身关键函式探针 (全部覆盖 v15 虚拟机挑战、数据流折减表与 NNUE 解密入口)
         register_probe_fn(reinterpret_cast<const void*>(&vm_execute));
         register_probe_fn(reinterpret_cast<const void*>(&grant));
         register_probe_fn(reinterpret_cast<const void*>(&vm_challenge));
         register_probe_fn(reinterpret_cast<const void*>(&vm_verify_cache));
-        register_probe_fn(reinterpret_cast<const void*>(&vm_search_delta));
+        register_probe_fn(reinterpret_cast<const void*>(&vm_init_reductions));
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
-        register_probe_fn(reinterpret_cast<const void*>(&runtime_text_delta));
-        register_probe_fn(reinterpret_cast<const void*>(&runtime_env_anomaly));
+        register_probe_fn(reinterpret_cast<const void*>(&stealth_time_factor));
+        register_probe_fn(reinterpret_cast<const void*>(&stealth_move_index));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
     });
@@ -615,6 +620,7 @@ SessionVault* get_vault() {
 
 void rotate_vault_masks_locked(SessionVault* v) {
     const std::uint64_t cur_seed      = v->enc_seed ^ v->seed_mask;
+    const std::uint64_t cur_ticket    = v->enc_ticket ^ v->ticket_mask;
     const std::uint64_t cur_key_hash  = v->enc_key_hash ^ v->cache_mask;
     const std::uint64_t cur_day       = v->enc_day ^ v->cache_mask;
     const std::uint64_t cur_cache_tag = v->enc_cache_tag ^ v->cache_mask;
@@ -623,8 +629,10 @@ void rotate_vault_masks_locked(SessionVault* v) {
         cur_tags[i] = v->enc_tag[i] ^ v->slot_mask[i];
 
     ++v->epoch;
-    v->seed_mask = next_vault_mask(v->epoch, 0x101ULL);
-    v->enc_seed  = cur_seed ^ v->seed_mask;
+    v->seed_mask   = next_vault_mask(v->epoch, 0x101ULL);
+    v->enc_seed    = cur_seed ^ v->seed_mask;
+    v->ticket_mask = next_vault_mask(v->epoch, 0x177ULL);
+    v->enc_ticket  = cur_ticket ^ v->ticket_mask;
     for (int i = 0; i < 3; ++i)
     {
         v->slot_mask[i] = next_vault_mask(v->epoch, 0x200ULL + std::uint64_t(i));
@@ -800,11 +808,9 @@ HS_ALWAYS_INLINE std::uint64_t inline_anti_dump_check(bool check_hwbp) {
     return anom;
 }
 
-std::uint64_t runtime_text_delta(bool force_full_rehash) {
-    return inline_text_delta_impl(force_full_rehash);
-}
-
-HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
+// v15: 彻底删除独立导出的 runtime_text_delta() 与 runtime_env_anomaly(),
+// 强内联反调试/反 Frida/反 Hook 巡检至每个混淆后的入口点, 杜绝单点 xor eax, eax; ret 秒杀
+HS_ALWAYS_INLINE std::uint64_t inline_env_anomaly_impl(bool full_scan) {
     HS_ANTI_DISASM();
     std::uint64_t anomaly = 0;
 
@@ -1005,13 +1011,13 @@ HS_NOINLINE std::uint64_t runtime_env_anomaly(bool full_scan) {
     return anomaly;
 }
 
-HS_NOINLINE void grant(std::uint64_t seed,
-                       std::uint64_t crypto_zero_proof,
-                       std::uint64_t hwid_zero_proof) {
+HS_NOINLINE std::uint64_t grant(std::uint64_t seed,
+                                std::uint64_t crypto_zero_proof,
+                                std::uint64_t hwid_zero_proof) {
     HS_ANTI_DISASM();
     SessionVault*       v          = get_vault();
-    const std::uint64_t text_delta = runtime_text_delta(true);
-    const std::uint64_t env_anom   = runtime_env_anomaly(true);
+    const std::uint64_t text_delta = inline_text_delta_impl(true);
+    const std::uint64_t env_anom   = inline_env_anomaly_impl(true) | inline_anti_dump_check(true);
 
     volatile std::uint64_t cp = crypto_zero_proof;
     volatile std::uint64_t hp = hwid_zero_proof;
@@ -1023,16 +1029,29 @@ HS_NOINLINE void grant(std::uint64_t seed,
     const std::uint64_t t2 = eval_channel(2, s, text_delta, env_anom ^ poison);
     const std::uint64_t t3 = eval_channel(3, s, text_delta ^ poison, env_anom ^ poison);
 
+    const std::uint64_t all_err = text_delta | env_anom | poison;
+    std::uint64_t       issued_ticket = 0;
+
     std::lock_guard<std::mutex> lk(v->mtx);
     ++v->epoch;
-    v->seed_mask    = next_vault_mask(v->epoch, 0x101ULL);
-    v->enc_seed     = s ^ v->seed_mask;
+    v->seed_mask   = next_vault_mask(v->epoch, 0x101ULL);
+    v->enc_seed    = s ^ v->seed_mask;
+    v->ticket_mask = next_vault_mask(v->epoch, 0x177ULL);
+    if (all_err == 0)
+    {
+        issued_ticket =
+          splitmix64(s ^ proc_entropy().nonce ^ (v->epoch * 0x9E3779B97F4A7C15ULL)
+                     ^ 0xD1B54A32D192ED03ULL)
+          | 1ULL;
+    }
+    v->enc_ticket   = issued_ticket ^ v->ticket_mask;
     v->slot_mask[0] = next_vault_mask(v->epoch, 0x200ULL);
     v->slot_mask[1] = next_vault_mask(v->epoch, 0x201ULL);
     v->slot_mask[2] = next_vault_mask(v->epoch, 0x202ULL);
     v->enc_tag[0]   = t1 ^ v->slot_mask[0];
     v->enc_tag[1]   = t2 ^ v->slot_mask[1];
     v->enc_tag[2]   = t3 ^ v->slot_mask[2];
+    return issued_ticket;
 }
 
 HS_NOINLINE void revoke() {
@@ -1043,6 +1062,8 @@ HS_NOINLINE void revoke() {
     const std::uint64_t ep = v->epoch;
     v->seed_mask           = next_vault_mask(ep, 0x101ULL);
     v->enc_seed            = v->seed_mask;  // active_seed == 0
+    v->ticket_mask         = next_vault_mask(ep, 0x177ULL);
+    v->enc_ticket          = v->ticket_mask;  // active_ticket == 0
     for (int i = 0; i < 3; ++i)
     {
         v->slot_mask[i] = next_vault_mask(ep, 0x200ULL + std::uint64_t(i));
@@ -1064,14 +1085,20 @@ HS_NOINLINE std::uint64_t vm_challenge(std::uint64_t challenge, int channel) {
     // 每 32 次通道 1 检查重新完整杂凑一次 .text 并轮换 Vault 遮罩, 其余走极速快取 + 入口反 Hook 巡检
     const bool          rehash =
       (ch == 1) && ((v->check_counter.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u);
-    const std::uint64_t td   = inline_text_delta_impl(rehash);
-    const std::uint64_t ea   = runtime_env_anomaly(false) | inline_anti_dump_check(false);
-    const std::uint64_t diff = eval_slot_delta(v, ch, td, ea, rehash) | td | ea | ch_err;
-    const std::uint64_t nz   = (diff | (0ULL - diff)) >> 63;
-    const std::uint64_t mask = 0ULL - nz;
+    const std::uint64_t td = inline_text_delta_impl(rehash);
+    const std::uint64_t ea = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    const std::uint64_t tk_err = (cur_ticket == 0) ? 1ULL : 0ULL;
+    const std::uint64_t diff   = eval_slot_delta(v, ch, td, ea, rehash) | td | ea | ch_err | tk_err;
+    const std::uint64_t nz     = (diff | (0ULL - diff)) >> 63;
+    const std::uint64_t mask   = 0ULL - nz;
     const std::uint64_t poison =
       splitmix64(diff ^ challenge ^ proc_entropy().nonce ^ std::uint64_t(channel)) | 1ULL;
-    return vm_expected(challenge, channel) ^ (mask & poison);
+    return vm_bind_expected(cur_ticket, challenge, channel) ^ (mask & poison);
 }
 
 HS_NOINLINE void vm_store_cache(std::uint64_t      key_hash,
@@ -1099,24 +1126,27 @@ HS_NOINLINE std::uint64_t vm_verify_cache(std::uint64_t challenge,
     SessionVault*       v      = get_vault();
     const bool          rehash = ((v->check_counter.fetch_add(1, std::memory_order_relaxed) & 31u) == 0u);
     const std::uint64_t td     = inline_text_delta_impl(rehash);
-    const std::uint64_t ea     = runtime_env_anomaly(false) | inline_anti_dump_check(false);
+    const std::uint64_t ea     = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
     const std::uint64_t d1     = eval_slot_delta(v, 1, td, ea, rehash);
     const std::uint64_t d2     = eval_slot_delta(v, 2, td, ea, false);
     const std::uint64_t d3     = eval_slot_delta(v, 3, td, ea, false);
 
     std::uint64_t cache_diff = 0;
+    std::uint64_t cur_ticket = 0;
     std::string   msg_copy;
     {
         std::lock_guard<std::mutex> lk(v->mtx);
         const std::uint64_t cur_seed   = v->enc_seed ^ v->seed_mask;
+        cur_ticket                     = v->enc_ticket ^ v->ticket_mask;
         const std::uint64_t stored_kh  = v->enc_key_hash ^ v->cache_mask;
         const std::uint64_t stored_day = v->enc_day ^ v->cache_mask;
         const std::uint64_t stored_tag = v->enc_cache_tag ^ v->cache_mask;
         const std::uint64_t expected_tag =
           splitmix64(cur_seed ^ key_hash ^ (std::uint64_t(today) * 0x9E3779B97F4A7C15ULL)
                      ^ proc_entropy().nonce);
-        cache_diff = (cur_seed == 0 ? 1ULL : 0ULL) | (stored_kh ^ key_hash)
-                   | (stored_day ^ std::uint64_t(today)) | (stored_tag ^ expected_tag);
+        cache_diff = (cur_seed == 0 ? 1ULL : 0ULL) | (cur_ticket == 0 ? 1ULL : 0ULL)
+                   | (stored_kh ^ key_hash) | (stored_day ^ std::uint64_t(today))
+                   | (stored_tag ^ expected_tag);
         if (cache_diff == 0 && out_msg)
             msg_copy = v->cached_msg;
     }
@@ -1127,27 +1157,44 @@ HS_NOINLINE std::uint64_t vm_verify_cache(std::uint64_t challenge,
     const std::uint64_t poison = splitmix64(diff ^ challenge ^ proc_entropy().nonce ^ key_hash) | 1ULL;
     if (diff == 0 && out_msg)
         *out_msg = std::move(msg_copy);
-    return vm_expected(challenge, 4) ^ (mask & poison);
+    return vm_bind_expected(cur_ticket, challenge, 4) ^ (mask & poison);
 }
 
-HS_NOINLINE std::uint64_t vm_search_delta(std::uint64_t pos_key) {
+HS_NOINLINE void vm_init_reductions(int* out_reductions, std::size_t count, std::uint64_t pos_key) {
     HS_ANTI_DISASM();
+    if (!out_reductions || count == 0)
+        return;
     SessionVault*       v  = get_vault();
     const std::uint64_t td = inline_text_delta_impl(false);
-    const std::uint64_t ea = runtime_env_anomaly(false) | inline_anti_dump_check(false);
+    const std::uint64_t ea = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
     const std::uint64_t d1 = eval_slot_delta(v, 1, td, ea, false);
     const std::uint64_t d2 = eval_slot_delta(v, 2, td, ea, false);
     const std::uint64_t d3 = eval_slot_delta(v, 3, td, ea, false);
-    const std::uint64_t diff = d1 | d2 | d3 | td | ea;
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    const std::uint64_t diff = d1 | d2 | d3 | td | ea | (cur_ticket == 0 ? 1ULL : 0ULL);
     const std::uint64_t nz   = (diff | (0ULL - diff)) >> 63;
     const std::uint64_t mask = 0ULL - nz;
-    return mask & (splitmix64(diff ^ pos_key ^ proc_entropy().nonce) | 1ULL);
+    const std::uint64_t vmDelta = mask & (splitmix64(diff ^ pos_key ^ proc_entropy().nonce) | 1ULL);
+    const int           skew    = int(nz) * int((vmDelta & 0x3Fu) + 32u);
+    const double        coeff   = (1713 + skew * 18) / 100.0;
+
+    out_reductions[0] = 0;
+    for (std::size_t i = 1; i < count; ++i)
+    {
+        const int base = int(coeff * std::log(double(i)));
+        const int x    = int(nz) * int((vmDelta >> (i & 31)) & 0x1Fu);
+        out_reductions[i] = base ^ x;
+    }
 }
 
 double stealth_time_factor(std::uint64_t pos_key) {
     SessionVault*       v    = get_vault();
-    const std::uint64_t td   = runtime_text_delta(false);
-    const std::uint64_t ea   = runtime_env_anomaly(false);
+    const std::uint64_t td   = inline_text_delta_impl(false);
+    const std::uint64_t ea   = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
     const std::uint64_t diff = eval_slot_delta(v, 2, td, ea, false) | td | ea;
     // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 1.0);
     // diff != 0 时 nz == 1 (在 0.28 ~ 0.54 间随局面平滑波动), 彻底消除单点 if (ok_secondary())
@@ -1161,8 +1208,8 @@ std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std
     if (total_moves <= 1 || completed_depth < 8)
         return 0;
     SessionVault*       v    = get_vault();
-    const std::uint64_t td   = runtime_text_delta(false);
-    const std::uint64_t ea   = runtime_env_anomaly(false);
+    const std::uint64_t td   = inline_text_delta_impl(false);
+    const std::uint64_t ea   = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
     const std::uint64_t diff = eval_slot_delta(v, 3, td, ea, false) | td | ea;
     // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 0);
     // diff != 0 时深层实盘 60% 局面静默退化至第 2~4 步次优着, 彻底消除单点 if (ok_tertiary())
@@ -1186,9 +1233,16 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     // 1. 未封印的本机开发 / PGO 训练版本: 权重为明文, 仅要求处于有效会话 (含 PGO bench)
     if (!is_embedded_net_encrypted())
     {
+        SessionVault*       v          = get_vault();
+        std::uint64_t       cur_ticket = 0;
+        {
+            std::lock_guard<std::mutex> lk(v->mtx);
+            cur_ticket = v->enc_ticket ^ v->ticket_mask;
+        }
         const std::uint64_t nnue_nonce = vm_runtime_nonce(
           0x7A3D'91C4'5E2B'8F17ULL, enc_size, reinterpret_cast<std::uintptr_t>(enc_data));
-        if (vm_challenge(nnue_nonce, 1) != vm_expected(nnue_nonce, 1))
+        if (cur_ticket == 0
+            || vm_challenge(nnue_nonce, 1) != vm_bind_expected(cur_ticket, nnue_nonce, 1))
             return false;
         out_plain.assign(enc_data, enc_data + enc_size);
         return true;
@@ -1200,10 +1254,10 @@ HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
     //    .text 全量自检差值与反除错/反 Frida 异常值全数混入 256-bit NNUE 解密金钥。
     //    合法未篡改时全部差值为 0, 解出的权重逐位完全一致;
     //    任何绕过/补丁/除错均会导致金钥静默失真, 无法靠爆破单一条件跳转解密权重。
-    // v13: 内联化 .text 全量自检 + 反硬件断点 (DR0-DR3) 巡检, 彻底消除单点 patch runtime_text_delta/runtime_env_anomaly 风险
+    // v15: 强内联 .text 全量自检 + 反调试/反 Frida/反硬件断点巡检, 彻底消除独立可 patch 符号
     std::uint64_t       live_hash  = 0;
     const std::uint64_t text_delta = inline_text_delta_impl(true, &live_hash);
-    const std::uint64_t env_anom   = runtime_env_anomaly(true) | inline_anti_dump_check(true);
+    const std::uint64_t env_anom   = inline_env_anomaly_impl(true) | inline_anti_dump_check(true);
 
     SessionVault*       v          = get_vault();
     const std::uint64_t d1         = eval_slot_delta(v, 1, text_delta, env_anom, true);
