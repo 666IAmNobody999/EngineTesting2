@@ -2526,19 +2526,10 @@ bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) 
 }
 
 
-// ChineseRule (長抽): returns a bitmask of opponent piece IDs that `c` threatens
-// to win with net material gain via a 1-check skewer (將軍抽吃) on the next turn.
-u16 Position::chinese_check_skewer_victims(Color c) {
-    StateInfo*  origSt  = st;
-    const Color origStm = sideToMove;
-    StateInfo   rootSt  = *origSt;
-    st                  = &rootSt;
-    sideToMove          = c;
-    st->checkersBB      = checkers_to(~c, king_square(c));
-    set_extra_bitboards();
-
-    u16 victims   = 0;
-    int nodesLeft = 96;
+// ChineseRule (長抽 / 要脅抽子): returns a bitmask of opponent piece IDs that `c`
+// threatens to win with net material gain via up to 2 consecutive checks (一將／兩將抽吃).
+u16 Position::chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, int& nodesLeft) {
+    u16 victims = 0;
 
     for (const auto& chk : MoveList<ALL>(*this))
     {
@@ -2558,7 +2549,11 @@ u16 Position::chinese_check_skewer_victims(Color c) {
         if (evasions.size() == 0)
         {
             undo_move(chk);
-            continue;  // mate threat handled by has_mate_threat()
+            // Top-level mate threats are handled by has_mate_threat(); inside a
+            // nested evasion branch getting mated is worse than losing any piece.
+            if (checksLeft < 2)
+                return 0xFFFF;
+            continue;
         }
 
         // Intersection across all legal evasions: a victim ID is threatened by
@@ -2576,7 +2571,7 @@ u16 Position::chinese_check_skewer_victims(Color c) {
 
             const int evLoss =
               capture(ev) ? hidden_root_piece_val(type_of(piece_on(ev.to_sq()))) : 0;
-            const int balAfterEv = chkGain - evLoss;
+            const int balAfterEv = balSoFar + chkGain - evLoss;
 
             StateInfo evSt;
             do_move(ev, evSt);
@@ -2605,6 +2600,9 @@ u16 Position::chinese_check_skewer_victims(Color c) {
                     evVictims |= u16(1) << idBoard[to];
             }
 
+            if (checksLeft > 1 && nodesLeft > 0)
+                evVictims |= chinese_check_skewer_dfs(c, checksLeft - 1, balAfterEv, nodesLeft);
+
             undo_move(ev);
             commonVictims &= evVictims;
             if (!commonVictims)
@@ -2614,6 +2612,21 @@ u16 Position::chinese_check_skewer_victims(Color c) {
         undo_move(chk);
         victims |= commonVictims;
     }
+
+    return victims;
+}
+
+u16 Position::chinese_check_skewer_victims(Color c) {
+    StateInfo*  origSt  = st;
+    const Color origStm = sideToMove;
+    StateInfo   rootSt  = *origSt;
+    st                  = &rootSt;
+    sideToMove          = c;
+    st->checkersBB      = checkers_to(~c, king_square(c));
+    set_extra_bitboards();
+
+    int nodesLeft = 256;
+    u16 victims   = chinese_check_skewer_dfs(c, 2, 0, nodesLeft);
 
     sideToMove = origStm;
     st         = origSt;

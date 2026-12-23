@@ -399,6 +399,7 @@ class Position {
     bool                  chinese_is_protected(Move captureMove);
     bool                  chinese_capture_is_suicide(Move captureMove);
     bool                  chinese_is_defensive_hold_chase(Square from, Square to, Color c);
+    u16                   chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, int& nodesLeft);
     u16                   chinese_check_skewer_victims(Color c);
     SkyChaseMap           sky_chased(Color c);
     template<bool AfterMove = false>
