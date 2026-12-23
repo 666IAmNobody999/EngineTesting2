@@ -518,12 +518,15 @@ ifeq ($(yitian),yes)
 	CXXFLAGS += -DHS_YITIAN_EDITION=1
 endif
 
-# preset=humankiller_sky / humansweeper_sky: default Attack Mode + SkyRule variants.
+# preset=humankiller_sky / humansweeper_sky / forceddraw_sky: default Attack Mode + SkyRule variants.
 ifeq ($(preset),humankiller_sky)
 	CXXFLAGS += -DHS_DEFAULT_ATTACK_HUMANKILLER=1 -DHS_DEFAULT_RULE_SKY=1
 endif
 ifeq ($(preset),humansweeper_sky)
 	CXXFLAGS += -DHS_DEFAULT_ATTACK_HUMANSWEEPER=1 -DHS_DEFAULT_RULE_SKY=1
+endif
+ifeq ($(preset),forceddraw_sky)
+	CXXFLAGS += -DHS_DEFAULT_ATTACK_FORCEDDRAW=1 -DHS_DEFAULT_RULE_SKY=1
 endif
 
 # Per-build randomized LicenseVM opcode & bytecode seed (fresh per build, shared across sub-makes)

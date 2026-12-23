@@ -54,6 +54,13 @@ jobs:
             exe: 幻神商业引擎(纯人清道夫模式)(天规)-Windows-x86-64-universal.exe
             yitian: 'no'
             preset: humansweeper_sky
+          - name: Windows-ForcedDraw-Sky
+            os: windows-latest
+            shell: msys2 {0}
+            ext: .exe
+            exe: 幻神商业引擎(挂白专用必和棋模式)(天规)-Windows-x86-64-universal.exe
+            yitian: 'no'
+            preset: forceddraw_sky
           # Linux: Ubuntu 22.04 (glibc 2.35) so that the binary also runs on
           # older distributions; libc++ is linked statically.
           - name: Linux

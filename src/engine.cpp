@@ -736,6 +736,9 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 #elif defined(HS_DEFAULT_ATTACK_HUMANSWEEPER)
       Option("HumanSweeper var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
              "HumanSweeper",
+#elif defined(HS_DEFAULT_ATTACK_FORCEDDRAW)
+      Option("ForcedDraw var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "ForcedDraw",
 #else
       Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
              "BestMove",
