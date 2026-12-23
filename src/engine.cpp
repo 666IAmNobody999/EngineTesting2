@@ -811,14 +811,14 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "Avoid_Sixty_Move_Draw", Option(true));
 
-    // Avoid_AdvantageDraw: when enabled (default false) and Draw Rule is None,
-    // automatically switches to DrawAsOpponentWin once the engine is >= +100 cp
-    // ahead (hysteresis: stays active until score drops <= 0 cp), with a safety
-    // fallback back to DrawRule::NONE if the search drops below -100 cp or is
-    // mated (never sacrificing material to avoid a forced draw). Automatically
-    // disabled in ForcedDraw and in BestMove during detected engine matches.
+    // Avoid_AdvDraw: when enabled (default true, and forced on in engine matches)
+    // and Draw Rule is None, automatically switches to DrawAsOpponentWin once the
+    // engine is >= +100 cp ahead (hysteresis: stays active until score drops <= 0 cp),
+    // with a safety fallback back to DrawRule::NONE if the search drops below -100 cp
+    // or is mated (never sacrificing material to avoid a forced draw). Permanently
+    // disabled in ForcedDraw mode.
     options.add(  //
-      "Avoid_AdvantageDraw", Option(false, [this](const Option&) {
+      "Avoid_AdvDraw", Option(true, [this](const Option&) {
           advantageDrawActive = false;
           sync_draw_rule();
           return std::nullopt;
@@ -1107,14 +1107,13 @@ void Engine::go(Search::LimitsType& limits) {
 
     choose_search_algorithm(limits);
 
-    // Avoid_AdvantageDraw: hysteresis activation (>= +100 cp ON, <= 0 cp OFF)
-    // when user Draw Rule is None, not ForcedDraw, and not BestMove engine match.
+    // Avoid_AdvDraw: hysteresis activation (>= +100 cp ON, <= 0 cp OFF)
+    // when user Draw Rule is None and not ForcedDraw; forced ON in engine matches.
     {
         const auto advMode     = Search::Attack::parse(options);
-        const bool advEligible = bool(options["Avoid_AdvantageDraw"])
+        const bool advEligible = (bool(options["Avoid_AdvDraw"]) || limits.engineMatch)
                               && drawRuleOption == DrawRuleOption::NONE
                               && advMode != Search::AttackMode::FORCED_DRAW
-                              && !(limits.engineMatch && advMode == Search::AttackMode::BEST_MOVE)
                               && !limits.forceImproved;
         if (!advEligible)
             advantageDrawActive = false;
