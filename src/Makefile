@@ -888,7 +888,8 @@ endif
 
 ifeq ($(znver5),yes)
 	ifeq ($(comp),$(filter $(comp),gcc clang mingw icx))
-		CXXFLAGS += -mtune=znver5 -mprefer-vector-width=512 -mfma -mf16c -mmovbe -mlzcnt -madx -mprfchw
+		ZNVER5_TUNE := $(if $(shell echo "" | $(CXX) -mtune=znver5 -x c++ -fsyntax-only - 2>/dev/null && echo ok),-mtune=znver5,-mtune=znver4)
+		CXXFLAGS += $(ZNVER5_TUNE) -mprefer-vector-width=512 -mfma -mf16c -mmovbe -mlzcnt -madx -mprfchw
 	endif
 endif
 
