@@ -260,6 +260,39 @@ void Search::Worker::start_searching() {
             sixtyRestart = false;
             uciPvSent    = iterative_deepening();
         } while (sixtyRestart);
+
+        // Avoid_AdvantageDraw safety fallback: if searching under DrawAsOpponentWin
+        // produced a forced loss or dropped below -100 cp, stop helper threads
+        // cleanly, restore DrawRule::NONE, clear TT, reset root scores, and
+        // re-search normally so the engine never sacrifices to dodge a forced draw.
+        if (threads.advantageDrawFallback.load(std::memory_order_acquire))
+        {
+            threads.stop = true;
+            threads.wait_for_search_finished();
+            RuleConfig::drawRule = RuleConfig::DrawRule::NONE;
+            tt.clear_from_main(threads);
+            for (auto& th : threads)
+            {
+                auto& w     = *th->worker;
+                w.rootDepth = 0;
+                for (auto& rm : w.rootMoves)
+                {
+                    rm.score         = -VALUE_INFINITE;
+                    rm.previousScore = -VALUE_INFINITE;
+                    rm.averageScore  = -VALUE_INFINITE;
+                    rm.uciScore      = -VALUE_INFINITE;
+                    rm.unset_inexact();
+                    rm.previousScoreExact = false;
+                }
+            }
+            threads.stop = false;
+            threads.start_searching();
+            do
+            {
+                sixtyRestart = false;
+                uciPvSent    = iterative_deepening();
+            } while (sixtyRestart);
+        }
     }
 
     // When we reach the maximum depth, we can arrive here without a raise of
@@ -988,6 +1021,20 @@ bool Search::Worker::iterative_deepening() {
             rootMoves         = threads.sixtyTiers[sixtyTier];
             rootDepth         = 0;
             sixtyRestart      = true;
+            return false;
+        }
+
+        // Avoid_AdvantageDraw safety fallback: if searching under DrawAsOpponentWin
+        // drops below -100 cp (at depth >= 4) or hits a forced loss, abort this pass
+        // so start_searching() immediately falls back to DrawRule::NONE.
+        if (mainThread && limits.advantageDrawGuard
+            && !threads.advantageDrawFallback.load(std::memory_order_relaxed) && !threads.stop
+            && (is_loss(rootMoves[0].score)
+                || (rootDepth >= 4
+                    && UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos) < -100)))
+        {
+            threads.advantageDrawFallback.store(true, std::memory_order_release);
+            threads.stop = true;
             return false;
         }
 

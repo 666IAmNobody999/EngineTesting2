@@ -811,6 +811,19 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "Avoid_Sixty_Move_Draw", Option(true));
 
+    // Avoid_AdvantageDraw: when enabled (default false) and Draw Rule is None,
+    // automatically switches to DrawAsOpponentWin once the engine is >= +100 cp
+    // ahead (hysteresis: stays active until score drops <= 0 cp), with a safety
+    // fallback back to DrawRule::NONE if the search drops below -100 cp or is
+    // mated (never sacrificing material to avoid a forced draw). Automatically
+    // disabled in ForcedDraw and in BestMove during detected engine matches.
+    options.add(  //
+      "Avoid_AdvantageDraw", Option(false, [this](const Option&) {
+          advantageDrawActive = false;
+          sync_draw_rule();
+          return std::nullopt;
+      }));
+
     options.add(  //
       "Repetition Rule",
 #ifdef HS_YITIAN_EDITION
@@ -880,22 +893,20 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
       "Draw Rule",
-      Option("None var None var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin",
-             "None", [this](const Option& o) {
-                 using DR = RuleConfig::DrawRule;
-                 const DR newRule =
-                   o == "DrawAsBlackWin"      ? DR::BLACK_WIN
-                   : o == "DrawAsRedWin"      ? DR::RED_WIN
-                   : o == "DrawRepAsBlackWin" ? DR::REP_BLACK_WIN
-                   : o == "DrawRepAsRedWin"   ? DR::REP_RED_WIN
-                                               : DR::NONE;
-                 if (newRule != RuleConfig::drawRule)
-                 {
-                     RuleConfig::drawRule = newRule;
-                     search_clear();
-                 }
-                 return std::nullopt;
-             }));
+      Option(
+        "None var None var DrawAsOpponentWin var DrawRepAsOpponentWin var DrawAsBlackWin var DrawAsRedWin var DrawRepAsBlackWin var DrawRepAsRedWin",
+        "None", [this](const Option& o) {
+            drawRuleOption =
+              o == "DrawAsOpponentWin"      ? DrawRuleOption::OPPONENT_WIN
+              : o == "DrawRepAsOpponentWin" ? DrawRuleOption::REP_OPPONENT_WIN
+              : o == "DrawAsBlackWin"       ? DrawRuleOption::BLACK_WIN
+              : o == "DrawAsRedWin"         ? DrawRuleOption::RED_WIN
+              : o == "DrawRepAsBlackWin"    ? DrawRuleOption::REP_BLACK_WIN
+              : o == "DrawRepAsRedWin"      ? DrawRuleOption::REP_RED_WIN
+                                            : DrawRuleOption::NONE;
+            sync_draw_rule();
+            return std::nullopt;
+        }));
 
     options.add(  //
       "Sixty Move Rule", Option(true, [this](const Option& o) {
@@ -1021,6 +1032,7 @@ void Engine::go(Search::LimitsType& limits) {
     // mutating global rule/fortress state, clearing TT, or pinning cores.
     threads.stop = true;
     wait_for_search_finished();
+    sync_draw_rule();
 
     if (RuleConfig::sixtyMoveRule && !limits.forceImproved)
     {
@@ -1094,6 +1106,59 @@ void Engine::go(Search::LimitsType& limits) {
     }
 
     choose_search_algorithm(limits);
+
+    // Avoid_AdvantageDraw: hysteresis activation (>= +100 cp ON, <= 0 cp OFF)
+    // when user Draw Rule is None, not ForcedDraw, and not BestMove engine match.
+    {
+        const auto advMode     = Search::Attack::parse(options);
+        const bool advEligible = bool(options["Avoid_AdvantageDraw"])
+                              && drawRuleOption == DrawRuleOption::NONE
+                              && advMode != Search::AttackMode::FORCED_DRAW
+                              && !(limits.engineMatch && advMode == Search::AttackMode::BEST_MOVE)
+                              && !limits.forceImproved;
+        if (!advEligible)
+            advantageDrawActive = false;
+        else
+        {
+            if (threads.advantageDrawFallback.load(std::memory_order_relaxed))
+                advantageDrawActive = false;
+
+            const Value prev = threads.main_manager()->bestPreviousScore;
+            if (prev != VALUE_INFINITE)
+            {
+                if (is_loss(prev))
+                    advantageDrawActive = false;
+                else if (is_win(prev))
+                    advantageDrawActive = true;
+                else
+                {
+                    const int prevCp = UCIEngine::to_cp_normalized(prev, pos);
+                    if (!advantageDrawActive && prevCp >= 100)
+                        advantageDrawActive = true;
+                    else if (advantageDrawActive && prevCp <= 0)
+                        advantageDrawActive = false;
+                }
+            }
+            else if (!advantageDrawActive)
+            {
+                auto mat = [&](Color c) {
+                    Value    v = VALUE_ZERO;
+                    Bitboard b = pos.pieces(c);
+                    while (b)
+                        v += PieceValue[pos.piece_on(pop_lsb(b))];
+                    return v;
+                };
+                const Color us = pos.side_to_move();
+                if (mat(us) - mat(~us) >= 200)
+                    advantageDrawActive = true;
+            }
+        }
+        sync_draw_rule();
+        if (advantageDrawActive && RuleConfig::sixtyMoveRule)
+            RuleConfig::refresh_rule60(pos.rule60_count());
+        limits.advantageDrawGuard = advantageDrawActive;
+    }
+
     avoid_sixty_move_draw(limits);
 
     // Opening book with a strength handicap, only for game moves (a clock, go
@@ -1379,6 +1444,7 @@ void Engine::new_game_state() {
     lastAvoidExchangeSig = -1;
     lastAvoidChasingSide = -1;
     lastBareKing         = false;
+    advantageDrawActive  = false;
 }
 
 void Engine::new_game() {
@@ -1566,7 +1632,45 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
         pos.do_move(m, states->back());
     }
 
+    sync_draw_rule();
     return std::nullopt;
+}
+
+void Engine::sync_draw_rule() {
+    using DR     = RuleConfig::DrawRule;
+    DR effective = DR::NONE;
+    switch (drawRuleOption)
+    {
+    case DrawRuleOption::OPPONENT_WIN :
+        effective = (pos.side_to_move() == WHITE) ? DR::BLACK_WIN : DR::RED_WIN;
+        break;
+    case DrawRuleOption::REP_OPPONENT_WIN :
+        effective = (pos.side_to_move() == WHITE) ? DR::REP_BLACK_WIN : DR::REP_RED_WIN;
+        break;
+    case DrawRuleOption::BLACK_WIN :
+        effective = DR::BLACK_WIN;
+        break;
+    case DrawRuleOption::RED_WIN :
+        effective = DR::RED_WIN;
+        break;
+    case DrawRuleOption::REP_BLACK_WIN :
+        effective = DR::REP_BLACK_WIN;
+        break;
+    case DrawRuleOption::REP_RED_WIN :
+        effective = DR::REP_RED_WIN;
+        break;
+    default :
+        effective = advantageDrawActive
+                      ? ((pos.side_to_move() == WHITE) ? DR::BLACK_WIN : DR::RED_WIN)
+                      : DR::NONE;
+        break;
+    }
+
+    if (effective != RuleConfig::drawRule)
+    {
+        RuleConfig::drawRule = effective;
+        search_clear();
+    }
 }
 
 // modifiers

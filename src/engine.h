@@ -128,6 +128,7 @@ class Engine {
     void avoid_sixty_move_draw(Search::LimitsType& limits);
     void choose_search_algorithm(Search::LimitsType& limits);
     void new_game_state();
+    void sync_draw_rule();
     std::filesystem::path knowledge_path() const;
     const std::filesystem::path binaryDirectory;
 
@@ -166,6 +167,18 @@ class Engine {
     bool sixtyMoveRuleExplicit = false;
     bool rule60MaxPlyExplicit  = false;
     bool inRuleCoupling        = false;
+
+    enum class DrawRuleOption {
+        NONE,
+        OPPONENT_WIN,
+        REP_OPPONENT_WIN,
+        BLACK_WIN,
+        RED_WIN,
+        REP_BLACK_WIN,
+        REP_RED_WIN
+    };
+    DrawRuleOption drawRuleOption      = DrawRuleOption::NONE;
+    bool           advantageDrawActive = false;
 };
 
 }  // namespace Stockfish

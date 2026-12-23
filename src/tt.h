@@ -94,6 +94,8 @@ class TranspositionTable {
 
     // Re-initialize memory, multithreaded
     void clear(ThreadPool& threads);
+    // Re-initialize memory when called from main search thread (helper threads idle)
+    void clear_from_main(ThreadPool& threads);
 
     // Must be called at the beginning of each root search to track entry aging
     void new_search();

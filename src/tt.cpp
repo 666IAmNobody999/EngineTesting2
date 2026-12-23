@@ -241,6 +241,27 @@ void TranspositionTable::clear(ThreadPool& threads) {
         threads.wait_on_thread(i);
 }
 
+void TranspositionTable::clear_from_main(ThreadPool& threads) {
+    generation8             = 0;
+    const usize threadCount = threads.num_threads();
+    const usize stride      = clusterCount / threadCount;
+
+    for (usize i = 1; i < threadCount; ++i)
+    {
+        threads.run_on_thread(i, [this, i, stride, threadCount]() {
+            const usize start = stride * i;
+            const usize len   = i + 1 != threadCount ? stride : clusterCount - start;
+            std::memset(static_cast<void*>(&table[start]), 0, len * sizeof(Cluster));
+        });
+    }
+
+    const usize len0 = threadCount > 1 ? stride : clusterCount;
+    std::memset(static_cast<void*>(&table[0]), 0, len0 * sizeof(Cluster));
+
+    for (usize i = 1; i < threadCount; ++i)
+        threads.wait_on_thread(i);
+}
+
 
 // Returns an approximation of the hashtable occupation during a search.
 // The hash is x permill full, as per UCI protocol. Only counts entries
