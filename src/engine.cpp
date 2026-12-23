@@ -1032,7 +1032,7 @@ void Engine::go(Search::LimitsType& limits) {
     // mutating global rule/fortress state, clearing TT, or pinning cores.
     threads.stop = true;
     wait_for_search_finished();
-    sync_draw_rule();
+    sync_draw_rule(false);
 
     if (RuleConfig::sixtyMoveRule && !limits.forceImproved)
     {
@@ -1122,9 +1122,14 @@ void Engine::go(Search::LimitsType& limits) {
             if (threads.advantageDrawFallback.load(std::memory_order_relaxed))
                 advantageDrawActive = false;
 
-            const Value prev = threads.main_manager()->bestPreviousScore;
+            Value prev = threads.main_manager()->bestPreviousScore;
             if (prev != VALUE_INFINITE)
             {
+                // If side to move flipped since last search (e.g. stepping ply-by-ply
+                // in infinite analysis), negate prev so it reflects the current side.
+                if (advantageDrawColor != COLOR_NB && pos.side_to_move() != advantageDrawColor)
+                    prev = -prev;
+
                 if (is_loss(prev))
                     advantageDrawActive = false;
                 else if (is_win(prev))
@@ -1152,7 +1157,8 @@ void Engine::go(Search::LimitsType& limits) {
                     advantageDrawActive = true;
             }
         }
-        sync_draw_rule();
+        advantageDrawColor = pos.side_to_move();
+        sync_draw_rule(false);
         if (advantageDrawActive && RuleConfig::sixtyMoveRule)
             RuleConfig::refresh_rule60(pos.rule60_count());
         limits.advantageDrawGuard = advantageDrawActive;
@@ -1283,13 +1289,21 @@ void Engine::go(Search::LimitsType& limits) {
               && !limits.nodes && !limits.mate);
         FortressConfig::detect(pos, isAnalysis);
     }
-    const bool curBareKing = Search::Attack::bare_king(Search::Attack::parse(options));
+    const auto curAttackMode = Search::Attack::parse(options);
+    const bool curBareKing   = Search::Attack::bare_king(curAttackMode);
+    bool       needTTClear   = false;
     if (curBareKing != lastBareKing)
     {
-        tt.clear(threads);
+        needTTClear  = true;
         lastBareKing = curBareKing;
     }
-    if (bool(options["Avoid_Exchange"]))
+    const bool avoidSubEligible = !curBareKing
+                               && curAttackMode != Search::AttackMode::FORCED_DRAW
+                               && curAttackMode != Search::AttackMode::IRON_PAWN
+                               && options["Attack Mode"] != "DoubleIronSlider"
+                               && !(limits.engineMatch
+                                    && curAttackMode == Search::AttackMode::BEST_MOVE);
+    if (avoidSubEligible && bool(options["Avoid_Exchange"]))
     {
         const int sig = (pos.count<ROOK>(WHITE) << 12)
                       | ((pos.count<KNIGHT>(WHITE) + pos.count<CANNON>(WHITE)) << 8)
@@ -1297,16 +1311,18 @@ void Engine::go(Search::LimitsType& limits) {
                       | (pos.count<KNIGHT>(BLACK) + pos.count<CANNON>(BLACK))
                       | (int(pos.side_to_move()) << 16);
         if (lastAvoidExchangeSig != -1 && lastAvoidExchangeSig != sig)
-            tt.clear(threads);
+            needTTClear = true;
         lastAvoidExchangeSig = sig;
     }
-    if (bool(options["Avoid_Chasing"]))
+    if (avoidSubEligible && bool(options["Avoid_Chasing"]))
     {
         const int side = int(pos.side_to_move());
         if (lastAvoidChasingSide != -1 && lastAvoidChasingSide != side)
-            tt.clear(threads);
+            needTTClear = true;
         lastAvoidChasingSide = side;
     }
+    if (needTTClear)
+        tt.clear(threads);
     threads.start_thinking(pos, states, limits);
 }
 
@@ -1444,6 +1460,7 @@ void Engine::new_game_state() {
     lastAvoidChasingSide = -1;
     lastBareKing         = false;
     advantageDrawActive  = false;
+    advantageDrawColor   = COLOR_NB;
 }
 
 void Engine::new_game() {
@@ -1549,7 +1566,10 @@ void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
     limits.sixtyGuard = !limits.searchmoves.empty();
 }
 
-void Engine::stop() { threads.stop = true; }
+void Engine::stop() {
+    threads.userStopped.store(true, std::memory_order_release);
+    threads.stop = true;
+}
 
 // Windows: other processes whose name contains "pikafish", "pika", "fish",
 // "cyclone" or "bugchess" (same user, not this executable) get CPU priority
@@ -1631,11 +1651,10 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
         pos.do_move(m, states->back());
     }
 
-    sync_draw_rule();
     return std::nullopt;
 }
 
-void Engine::sync_draw_rule() {
+void Engine::sync_draw_rule(bool fullClear) {
     using DR     = RuleConfig::DrawRule;
     DR effective = DR::NONE;
     switch (drawRuleOption)
@@ -1668,7 +1687,10 @@ void Engine::sync_draw_rule() {
     if (effective != RuleConfig::drawRule)
     {
         RuleConfig::drawRule = effective;
-        search_clear();
+        if (fullClear)
+            search_clear();
+        else
+            tt.clear(threads);
     }
 }
 

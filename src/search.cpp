@@ -261,11 +261,12 @@ void Search::Worker::start_searching() {
             uciPvSent    = iterative_deepening();
         } while (sixtyRestart);
 
-        // Avoid_AdvantageDraw safety fallback: if searching under DrawAsOpponentWin
+        // Avoid_AdvDraw safety fallback: if searching under DrawAsOpponentWin
         // produced a forced loss or dropped below -100 cp, stop helper threads
-        // cleanly, restore DrawRule::NONE, clear TT, reset root scores, and
+        // cleanly, restore DrawRule::NONE, clear TT, reset root/time state, and
         // re-search normally so the engine never sacrifices to dodge a forced draw.
-        if (threads.advantageDrawFallback.load(std::memory_order_acquire))
+        if (threads.advantageDrawFallback.load(std::memory_order_acquire)
+            && !threads.userStopped.load(std::memory_order_relaxed))
         {
             threads.stop = true;
             threads.wait_for_search_finished();
@@ -273,8 +274,9 @@ void Search::Worker::start_searching() {
             tt.clear_from_main(threads);
             for (auto& th : threads)
             {
-                auto& w     = *th->worker;
-                w.rootDepth = 0;
+                auto& w           = *th->worker;
+                w.rootDepth       = 0;
+                w.bestMoveChanges = 0;
                 for (auto& rm : w.rootMoves)
                 {
                     rm.score         = -VALUE_INFINITE;
@@ -285,6 +287,7 @@ void Search::Worker::start_searching() {
                     rm.previousScoreExact = false;
                 }
             }
+            main_manager()->iterValue.fill(VALUE_ZERO);
             threads.stop = false;
             threads.start_searching();
             do
@@ -1024,11 +1027,13 @@ bool Search::Worker::iterative_deepening() {
             return false;
         }
 
-        // Avoid_AdvantageDraw safety fallback: if searching under DrawAsOpponentWin
+        // Avoid_AdvDraw safety fallback: if searching under DrawAsOpponentWin
         // drops below -100 cp (at depth >= 4) or hits a forced loss, abort this pass
-        // so start_searching() immediately falls back to DrawRule::NONE.
+        // so start_searching() immediately falls back to DrawRule::NONE (even if
+        // time management just stopped the search on this depth; respect user stop).
         if (mainThread && limits.advantageDrawGuard
-            && !threads.advantageDrawFallback.load(std::memory_order_relaxed) && !threads.stop
+            && !threads.advantageDrawFallback.load(std::memory_order_relaxed)
+            && !threads.userStopped.load(std::memory_order_relaxed)
             && (is_loss(rootMoves[0].score)
                 || (rootDepth >= 4
                     && UCIEngine::to_cp_normalized(rootMoves[0].score, rootPos) < -100)))
@@ -2561,11 +2566,12 @@ moves_loop:  // When in check, search starts here
     int  cnVsRDeferredIdx       = 0;
     bool searchingCnVsRDeferred = false;
 
-    // Avoid_Chasing: snapshot opponent major pieces already attacked by rootColor
-    // before trying moves at this node (zero cost when disabled).
-    const bool     trackChase = avoidChasing && us == rootColor;
-    const Bitboard oppMajorAttackedBefore =
-      trackChase ? major_attacked_bb(pos, rootColor) : Bitboard(0);
+    // Avoid_Chasing: lazily snapshot opponent major pieces already attacked by
+    // rootColor on the first non-capture move at this node (zero cost when disabled
+    // or when the node cuts off on captures).
+    const bool trackChase             = avoidChasing && us == rootColor;
+    Bitboard   oppMajorAttackedBefore = 0;
+    bool       chasedSnapReady        = false;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
@@ -2815,6 +2821,12 @@ moves_loop:  // When in check, search starts here
             extension = 1;
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
+
+        if (trackChase && !capture && !chasedSnapReady) [[unlikely]]
+        {
+            oppMajorAttackedBefore = major_attacked_bb(pos, rootColor);
+            chasedSnapReady        = true;
+        }
 
         // Step 17. Make the move
         do_move(pos, move, st, givesCheck, capture, *ss);

@@ -160,9 +160,11 @@ class ThreadPool {
     // chosen by the main thread, see Search::Worker::iterative_deepening().
     std::vector<Search::RootMoves> sixtyTiers;
     std::atomic_int                sixtyTier{0};
-    // Avoid_AdvantageDraw: raised by main thread when DrawAsOpponentWin search
+    // Avoid_AdvDraw: raised by main thread when DrawAsOpponentWin search
     // falls below -100 cp or gets mated, triggering clean fallback to DrawRule::NONE.
     std::atomic_bool               advantageDrawFallback{false};
+    // Set by Engine::stop() so time-triggered stops can still run safety fallback.
+    std::atomic_bool               userStopped{false};
 
     auto cbegin() const noexcept { return threads.cbegin(); }
     auto begin() noexcept { return threads.begin(); }

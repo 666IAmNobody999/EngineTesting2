@@ -128,7 +128,7 @@ class Engine {
     void avoid_sixty_move_draw(Search::LimitsType& limits);
     void choose_search_algorithm(Search::LimitsType& limits);
     void new_game_state();
-    void sync_draw_rule();
+    void sync_draw_rule(bool fullClear = true);
     std::filesystem::path knowledge_path() const;
     const std::filesystem::path binaryDirectory;
 
@@ -179,6 +179,7 @@ class Engine {
     };
     DrawRuleOption drawRuleOption      = DrawRuleOption::NONE;
     bool           advantageDrawActive = false;
+    Color          advantageDrawColor  = COLOR_NB;
 };
 
 }  // namespace Stockfish

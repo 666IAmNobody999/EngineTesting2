@@ -338,6 +338,7 @@ void ThreadPool::start_thinking(Position& pos, StateListPtr& states, Search::Lim
     main_manager()->stopOnPonderhit = stop = false;
     main_manager()->ponder                 = limits.ponderMode;
     advantageDrawFallback.store(false, std::memory_order_relaxed);
+    userStopped.store(false, std::memory_order_relaxed);
 
     increaseDepth = true;
 
