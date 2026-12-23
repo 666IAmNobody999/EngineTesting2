@@ -730,8 +730,16 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // of Bare King live in the transposition table, so switching modes clears it.
     options.add(  //
       "Attack Mode",
+#ifdef HS_DEFAULT_ATTACK_HUMANKILLER
+      Option("HumanKiller var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "HumanKiller",
+#elif defined(HS_DEFAULT_ATTACK_HUMANSWEEPER)
+      Option("HumanSweeper var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "HumanSweeper",
+#else
       Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
              "BestMove",
+#endif
              [this](const Option& o) {
                  Search::Attack::killerFull = false;
                  lastBareKing               = false;
@@ -805,6 +813,9 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 #ifdef HS_YITIAN_EDITION
       Option("YiTianRule var AsianRule var SkyRule var QiZheRule var YiTianRule var ChineseRule var ComputerRule",
              "YiTianRule", [this](const Option& o) {
+#elif defined(HS_DEFAULT_RULE_SKY)
+      Option("SkyRule var AsianRule var SkyRule var QiZheRule var YiTianRule var ChineseRule var ComputerRule",
+             "SkyRule", [this](const Option& o) {
 #else
       Option("AsianRule var AsianRule var SkyRule var QiZheRule var YiTianRule var ChineseRule var ComputerRule",
              "AsianRule", [this](const Option& o) {

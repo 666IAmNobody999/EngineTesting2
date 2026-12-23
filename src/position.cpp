@@ -60,6 +60,8 @@ namespace RuleConfig {
 // YiTianRule completely disables it (弈天需手动提和，防止超过 120 步后误判和而送子).
 #ifdef HS_YITIAN_EDITION
 RepetitionRule repetitionRule  = RepetitionRule::YITIAN;
+#elif defined(HS_DEFAULT_RULE_SKY)
+RepetitionRule repetitionRule  = RepetitionRule::SKY;
 #else
 RepetitionRule repetitionRule  = RepetitionRule::ASIAN;
 #endif

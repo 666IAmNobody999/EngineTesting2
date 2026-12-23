@@ -32,12 +32,28 @@ jobs:
             ext: .exe
             exe: 幻神商业引擎-Windows-x86-64-universal.exe
             yitian: 'no'
+            preset: ''
           - name: Windows-YiTian
             os: windows-latest
             shell: msys2 {0}
             ext: .exe
             exe: 幻神商业引擎(弈天棋缘版)-Windows-x86-64-universal.exe
             yitian: 'yes'
+            preset: ''
+          - name: Windows-HumanKiller-Sky
+            os: windows-latest
+            shell: msys2 {0}
+            ext: .exe
+            exe: 幻神商业引擎(纯人杀手模式)(天规)-Windows-x86-64-universal.exe
+            yitian: 'no'
+            preset: humankiller_sky
+          - name: Windows-HumanSweeper-Sky
+            os: windows-latest
+            shell: msys2 {0}
+            ext: .exe
+            exe: 幻神商业引擎(纯人清道夫模式)(天规)-Windows-x86-64-universal.exe
+            yitian: 'no'
+            preset: humansweeper_sky
           # Linux: Ubuntu 22.04 (glibc 2.35) so that the binary also runs on
           # older distributions; libc++ is linked statically.
           - name: Linux
@@ -46,6 +62,7 @@ jobs:
             ext: ''
             exe: 幻神商业引擎-Linux-x86-64-universal
             yitian: 'no'
+            preset: ''
     defaults:
       run:
         working-directory: src
@@ -155,7 +172,7 @@ jobs:
           fi
           BUILD=pikafish-build${{ matrix.config.ext }}
           # embed=yes: the net is embedded in the binary on every platform
-          make -j4 profile-build EXE=$BUILD embed=yes yitian=${{ matrix.config.yitian }} RUN_PREFIX="$SDE -future --"
+          make -j4 profile-build EXE=$BUILD embed=yes yitian=${{ matrix.config.yitian }} preset=${{ matrix.config.preset }} RUN_PREFIX="$SDE -future --"
           make strip EXE=$BUILD
           cp "$BUILD" "../$EXE"
 
