@@ -4182,7 +4182,9 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
     // YiTianRule 27：总步数（双方着法总数）达到 400 步判和；33：若一方被绝杀或困毙则不判和。
     // QiZheRule：棋局到 400 步自动判和；SkyRule（4）：总步数达到 400 步（200 回合）
     // 自动判和，若一方最后一步绝杀或困毙局面，不判和。
-    if (gamePly >= 400
+    // 若开搜时根局面已达/超过 400 步（gamePly - ply >= 400），代表界面未判和而强行续弈，
+    // 暂停本次 400 步判和截断，避免所有非绝杀着法均在 ply==1 判 0 分导致乱送子。
+    if (gamePly >= 400 && (gamePly - ply) < 400
         && (RuleConfig::repetitionRule == RuleConfig::RepetitionRule::YITIAN
             || RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE
             || RuleConfig::repetitionRule == RuleConfig::RepetitionRule::SKY))
