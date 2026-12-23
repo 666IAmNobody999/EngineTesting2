@@ -480,7 +480,11 @@ enum class Mode {
 // the highest score (ties weighted by games, at least 1); NORMAL picks within
 // ScoreMargin below the best score weighted by games; FULLY_RANDOM picks
 // uniformly at random among all of them.
-Move choose(std::vector<Entry>& entries, Position& pos, Mode mode, usize* found) {
+Move choose(std::vector<Entry>& entries,
+            Position&           pos,
+            Mode                mode,
+            usize*              found,
+            u64                 persona = 0) {
     constexpr int ScoreMargin = 20;
 
     const MoveList<ALL> legal(pos);
@@ -505,8 +509,10 @@ Move choose(std::vector<Entry>& entries, Position& pos, Mode mode, usize* found)
         return Move::none();
 
     static PRNG rng(u64(now()) | 1);
+    const u64   roll = rng.rand<u64>();
+    const u64   pick = persona ? (roll % 5 ? mix64(persona ^ book_hash(pos)) : roll / 5) : roll;
     if (mode == Mode::FULLY_RANDOM)
-        return ok[rng.rand<u64>() % ok.size()].move;
+        return ok[pick % ok.size()].move;
 
     int best = ok[0].score;
     for (const Entry& e : ok)
@@ -516,7 +522,7 @@ Move choose(std::vector<Entry>& entries, Position& pos, Mode mode, usize* found)
     for (Entry& e : ok)
         total += e.games = e.score >= best - margin ? std::max<u64>(e.games, 1) : 0;
 
-    u64 r = rng.rand<u64>() % total;
+    u64 r = pick % total;
     for (const Entry& e : ok)
         if (r < e.games)
             return e.move;
@@ -538,7 +544,15 @@ bool lookup(Reader& r, u64 count, const Position& pos, std::vector<Entry>& entri
 }
 
 // The move of the remote book `url` for `pos` within budgetMs (see RemoteBook)
-Move probe_remote(const std::string& url, Position& pos, Mode mode, usize* found, int budgetMs) {
+Move probe_remote(const std::string& url,
+                  Position&          pos,
+                  Mode               mode,
+                  usize*             found,
+                  int                budgetMs,
+                  bool*              available = nullptr,
+                  u64                persona   = 0) {
+    if (available)
+        *available = false;
     static RemoteBook book;
     if (book.url != url)
         book.reset(url);
@@ -549,25 +563,39 @@ Move probe_remote(const std::string& url, Position& pos, Mode mode, usize* found
     book.lastPly = ply;
 
     const TimePoint start = now();
-    if (book.misses >= RemoteBook::OutOfBookStop
-        || (book.failed && start - book.failedAt < RemoteBook::RetryMs))
+    if (book.misses >= RemoteBook::OutOfBookStop)
+    {
+        if (available && book.valid)
+            *available = true;
+        return Move::none();
+    }
+    if (book.failed && start - book.failedAt < RemoteBook::RetryMs)
         return Move::none();
     const TimePoint deadline = start + budgetMs;
     if (!book.valid && !book.open(deadline))
         return Move::none();
+    if (available)
+        *available = true;
 
     std::vector<Entry>   entries;
     RemoteBook::Lookup   r(book, deadline);
     if (!lookup(r, book.count, pos, entries))
         return Move::none();
-    const Move m = choose(entries, pos, mode, found);
+    const Move m = choose(entries, pos, mode, found, persona);
     book.misses  = m ? 0 : book.misses + 1;
     return m;
 }
 
 // The move of the local file for `pos`, Move::none() if none (no file, not a
 // book position, no legal move left).
-Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* found) {
+Move probe(const std::filesystem::path& file,
+           Position&                    pos,
+           Mode                         mode,
+           usize*                       found,
+           bool*                        available = nullptr,
+           u64                          persona   = 0) {
+    if (available)
+        *available = false;
     struct FileCache {
         std::filesystem::path path;
         std::ifstream         stream;
@@ -623,12 +651,14 @@ Move probe(const std::filesystem::path& file, Position& pos, Mode mode, usize* f
 
     if (!cache.valid)
         return Move::none();
+    if (available)
+        *available = true;
 
     cache.stream.clear();
     std::vector<Entry> entries;
     FileReader         r(cache.stream);
     lookup(r, cache.count, pos, entries);
-    return choose(entries, pos, mode, found);
+    return choose(entries, pos, mode, found, persona);
 }
 
 }  // namespace Knowledge
@@ -1054,19 +1084,24 @@ void Engine::go(Search::LimitsType& limits) {
         && limits.searchmoves.empty() && limits.banmoves.empty()
         && (limits.use_time_management() || limits.movetime || limits.depth || limits.nodes))
     {
-        // With a strength handicap (UCI_LimitStrength, TianTian Skill Level or
-        // Skill Level below 20) the human-like book of xqbook.h, otherwise, except
-        // in Forced Draw and IronPawn, EngineKnowledge.bin when the option is on
-        // and the file exists.
-        Move       m          = Move::none();
-        const auto attackMode = Search::Attack::parse(options);
+        // Except in Forced Draw and IronPawn, when EngineKnowledge is on and
+        // readable it takes precedence over (and replaces) the built-in Wizard
+        // book of xqbook.h even under TianTian Skill Level / Skill Level /
+        // UCI_LimitStrength, inheriting both the skill depth limit and the
+        // Opening Persona repertoire (4/5 fixed style, 1/5 weighted variation).
+        // When no readable knowledge book is available, a strength handicap
+        // falls back to the built-in Wizard book.
+        Move       m                  = Move::none();
+        bool       knowledgeAvailable = false;
+        const auto attackMode         = Search::Attack::parse(options);
+        const int  maxDepth           = book_max_depth(options);
+        const bool withinDepth        = !maxDepth || pos.game_ply() < maxDepth;
+        const u64  persona            = maxDepth ? persona_seed(options) : 0;
         if (options["Attack Mode"] == "DoubleIronSlider")
             m = double_iron_slider_move(pos);
         if (m)
             ;  // Forced DoubleIronSlider opening move takes precedence over books
-        else if (const int maxDepth = book_max_depth(options))
-            m = book_move(pos, maxDepth, persona_seed(options));
-        else if (bool(options["EngineKnowledge"])
+        else if (withinDepth && bool(options["EngineKnowledge"])
                  && attackMode != Search::AttackMode::FORCED_DRAW
                  && attackMode != Search::AttackMode::IRON_PAWN)
         {
@@ -1086,14 +1121,17 @@ void Engine::go(Search::LimitsType& limits) {
                 else if (limits.movetime)
                     budget = std::min<TimePoint>(budget, limits.movetime / 4);
                 if (budget >= 100)
-                    m = Knowledge::probe_remote(file, pos, km, &n, int(budget));
+                    m = Knowledge::probe_remote(file, pos, km, &n, int(budget),
+                                                &knowledgeAvailable, persona);
             }
             else
-                m = Knowledge::probe(knowledge_path(), pos, km, &n);
+                m = Knowledge::probe(knowledge_path(), pos, km, &n, &knowledgeAvailable, persona);
             if (m)
                 sync_cout << "info string EngineKnowledge: " << UCIEngine::move(m) << " ("
                           << n << " book move" << (n > 1 ? "s" : "") << ")" << sync_endl;
         }
+        if (!m && !knowledgeAvailable && withinDepth && maxDepth)
+            m = book_move(pos, maxDepth, persona);
         if (m)
         {
             limits.searchmoves = {UCIEngine::move(m)};

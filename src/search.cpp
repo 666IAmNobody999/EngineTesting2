@@ -1211,8 +1211,7 @@ bool Search::Worker::iterative_deepening() {
     }
 
     if (!drawPlayed
-        && ((Attack::human_like(attackMode) && !analysisMode
-             && rootPos.game_ply() >= Attack::DrawPlayMinPly)
+        && ((Attack::human_like(attackMode) && rootPos.game_ply() >= Attack::DrawPlayMinPly)
             || attackMode == AttackMode::FORCED_DRAW)
         && is_mainthread() && !skill.enabled()
         && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
@@ -1370,7 +1369,7 @@ bool Search::Worker::iterative_deepening() {
     // In the Bare King modes mates against a defended king are shaped into
     // non-mate scores, so only real mate scores are randomised.
     bool killerMissedNow = false;
-    if (Attack::human_like(attackMode) && !analysisMode && is_mainthread() && !skill.enabled())
+    if (Attack::human_like(attackMode) && is_mainthread() && !skill.enabled())
     {
         int& lastMate = main_manager()->humanMatePly;
 
@@ -1510,7 +1509,7 @@ bool Search::Worker::iterative_deepening() {
     // randomises, so nothing is done when it is enabled, and decisive (mate)
     // scores never take part. The chosen move is still at least a draw, as the
     // drop never exceeds the advantage.
-    if (Attack::human_like(attackMode) && !analysisMode && !(mainThread && mainThread->ponder)
+    if (Attack::human_like(attackMode) && !(mainThread && mainThread->ponder)
         && !killerMissedNow && is_mainthread() && !skill.enabled()
         && rootMoves[0].score != -VALUE_INFINITE && !rootMoves[0].inexactUpper
         && !is_decisive(rootMoves[0].score))
