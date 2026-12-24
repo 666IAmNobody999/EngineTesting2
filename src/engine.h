@@ -156,6 +156,7 @@ class Engine {
     int       lastAvoidExchangeSig = -1;
     int       lastAvoidChasingSide = -1;
     bool      lastBareKing         = false;
+    int       lastBareKingSide     = -1;
 
     // Last position passed to set_position(), so toggling Attack Mode = IronPawn
     // mid-game immediately recomputes the iron pawn state without waiting for a new position.

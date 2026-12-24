@@ -746,6 +746,10 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
              [this](const Option& o) {
                  Search::Attack::killerFull = false;
                  lastBareKing               = false;
+                 lastBareKingSide           = -1;
+                 advantageDrawActive        = false;
+                 advantageDrawColor         = COLOR_NB;
+                 sync_draw_rule(false);
                  const bool newIron = (o == "IronPawn");
                  if (newIron != RuleConfig::ironPawnMode)
                  {
@@ -1108,12 +1112,13 @@ void Engine::go(Search::LimitsType& limits) {
     choose_search_algorithm(limits);
 
     // Avoid_AdvDraw: hysteresis activation (>= +100 cp ON, <= 0 cp OFF)
-    // when user Draw Rule is None and not ForcedDraw; forced ON in engine matches.
+    // when user Draw Rule is None and not ForcedDraw or HumanLike*; forced ON in engine matches.
     {
         const auto advMode     = Search::Attack::parse(options);
         const bool advEligible = (bool(options["Avoid_AdvDraw"]) || limits.engineMatch)
                               && drawRuleOption == DrawRuleOption::NONE
                               && advMode != Search::AttackMode::FORCED_DRAW
+                              && !Search::Attack::human_like(advMode)
                               && !limits.forceImproved;
         if (!advEligible)
             advantageDrawActive = false;
@@ -1289,13 +1294,15 @@ void Engine::go(Search::LimitsType& limits) {
               && !limits.nodes && !limits.mate);
         FortressConfig::detect(pos, isAnalysis);
     }
-    const auto curAttackMode = Search::Attack::parse(options);
-    const bool curBareKing   = Search::Attack::bare_king(curAttackMode);
-    bool       needTTClear   = false;
-    if (curBareKing != lastBareKing)
+    const auto curAttackMode   = Search::Attack::parse(options);
+    const bool curBareKing     = Search::Attack::bare_king(curAttackMode);
+    const int  curBareKingSide = curBareKing ? int(pos.side_to_move()) : -1;
+    bool       needTTClear     = false;
+    if (curBareKing != lastBareKing || (curBareKing && curBareKingSide != lastBareKingSide))
     {
-        needTTClear  = true;
-        lastBareKing = curBareKing;
+        needTTClear      = true;
+        lastBareKing     = curBareKing;
+        lastBareKingSide = curBareKingSide;
     }
     const bool avoidSubEligible = !curBareKing
                                && curAttackMode != Search::AttackMode::FORCED_DRAW
@@ -1459,6 +1466,7 @@ void Engine::new_game_state() {
     lastAvoidExchangeSig = -1;
     lastAvoidChasingSide = -1;
     lastBareKing         = false;
+    lastBareKingSide     = -1;
     advantageDrawActive  = false;
     advantageDrawColor   = COLOR_NB;
 }
