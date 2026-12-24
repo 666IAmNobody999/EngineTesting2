@@ -611,6 +611,7 @@ SessionVault* get_vault() {
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
         register_probe_fn(reinterpret_cast<const void*>(&stealth_move_index));
         register_probe_fn(reinterpret_cast<const void*>(&vm_search_gate));
+        register_probe_fn(reinterpret_cast<const void*>(&vm_loop_tick));
         register_probe_fn(reinterpret_cast<const void*>(&vm_post_search_guard));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
@@ -1312,6 +1313,40 @@ HS_NOINLINE bool vm_search_gate() {
         return true;
 
     return false;
+}
+
+HS_NOINLINE bool vm_loop_tick() {
+    HS_ANTI_DISASM();
+    SessionVault*       v          = get_vault();
+    const std::uint64_t td         = inline_text_delta_impl(false);
+    const std::uint64_t ea         = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    const std::uint64_t diff =
+      eval_slot_delta(v, 3, td, ea, false) | td | ea | (cur_ticket == 0 ? 1ULL : 0ULL);
+    if (diff == 0)
+        return false;
+
+    auto is_entry_patched = [](const void* fn) -> bool {
+        const auto*        p  = reinterpret_cast<volatile const std::uint8_t*>(fn);
+        const std::uint8_t b0 = p[0];
+        return b0 == 0x31u || b0 == 0x33u || b0 == 0xC3u || b0 == 0xE9u || b0 == 0xEBu
+            || b0 == 0x90u || b0 == 0xCCu;
+    };
+
+    // 仅当授权异常且第 1 层或第 1.5 层已被绕过/篡改时计数, 随机第 3~7 次 go 自然结束 UCI 主循环
+    if (!is_entry_patched(reinterpret_cast<const void*>(&stealth_move_index))
+        && !is_entry_patched(reinterpret_cast<const void*>(&vm_search_gate)))
+        return false;
+
+    static std::atomic<std::uint64_t> s_goSeq{0};
+    const std::uint64_t               n = s_goSeq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+    const std::uint64_t               target =
+      3ULL + (splitmix64(proc_entropy().nonce ^ 0x6C8E'9CF5'7093'2BD5ULL) % 5ULL);
+    return n >= target;
 }
 
 HS_NOINLINE std::size_t vm_post_search_guard(std::size_t total_moves, std::uint64_t pos_key) {

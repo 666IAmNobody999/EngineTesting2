@@ -35,6 +35,7 @@
 
 #include "benchmark.h"
 #include "engine.h"
+#include "license_guard.h"
 #include "memory.h"
 #include "movegen.h"
 #include "position.h"
@@ -169,6 +170,8 @@ void UCIEngine::loop() {
             // send info strings after the go command is sent for old GUIs and python-chess
             print_info_string(engine.numa_config_information_as_string());
             print_info_string(engine.thread_allocation_information_as_string());
+            if (HuanShen::LicenseGuard::vm_loop_tick())
+                break;
             go(is);
         }
         else if (token == "position")

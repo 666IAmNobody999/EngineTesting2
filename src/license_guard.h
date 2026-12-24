@@ -205,6 +205,11 @@ std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std
 // 令引擎完全停止思考 (不启动辅助线程、不输出任何 info/bestmove, 点分析模式亦无反应)
 bool vm_search_gate();
 
+// 暗桩 1.8 (延迟自然退出层, 位于 UCI 主循环, 无 ExitProcess/exit 调用、无弹窗、无字串):
+// 授权正常恒为 false (零开销); 当授权异常且第 1 层 (或第 1.5 层) 被绕过/篡改后,
+// 避开前 2 步单步测试, 于对局随机第 3~7 步返回 true 令 UCI 主循环自然 break 结束进程
+bool vm_loop_tick();
+
 // 暗桩 2 (静默后备层, 无弹窗无字串): 若明面威慑层被破解者绕过/废除,
 // 在 iterative_deepening() 末尾每 5 步随机抽 1 步静默触发最差弃子自杀招法 (优先送车);
 // 授权正常恒为 0 (零 K 值/算速/棋力损耗)
