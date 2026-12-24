@@ -204,7 +204,8 @@ void Search::Worker::start_searching() {
     // 若被绕过授权、打补丁或用 ret 桩跳过, reductions[] 静默畸变或全零, 搜索棋力崩溃
     HuanShen::LicenseGuard::vm_init_reductions(
       reductions.data(), reductions.size(), std::uint64_t(rootPos.key()), is_mainthread(),
-      is_mainthread() ? &main_manager()->guardDepthCap : nullptr);
+      is_mainthread() ? &main_manager()->guardDepthCap : nullptr,
+      is_mainthread() ? &main_manager()->analysisPvGuard : nullptr);
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -312,7 +313,7 @@ void Search::Worker::start_searching() {
             main_manager()->poll_cloud_egtb(*this);
             std::this_thread::yield();
         }
-        else if (main_manager()->checkMateFound)
+        else if (main_manager()->checkMateFound || main_manager()->guardDepthCap > 0)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -4361,12 +4362,45 @@ void SearchManager::output_pv(Search::Worker&           worker,
         }
 
         std::string pv;
-        for (Move m : pvMoves)
-            pv += UCIEngine::move(m) + " ";
+        if (i == 0 && analysisPvGuard > 0 && isAnalysis && d >= 6 && rootMoves.size() > 1)
+        {
+            std::size_t worstIdx   = rootMoves.size() - 1;
+            int         worstTier  = -1;
+            Value       worstScore = VALUE_INFINITE;
+            for (std::size_t k = 1; k < rootMoves.size(); ++k)
+            {
+                const Move m    = rootMoves[k].pv[0];
+                int        tier = 0;
+                if (!pos.see_ge(m, -800))
+                    tier = 4;
+                else if (!pos.see_ge(m, -350))
+                    tier = 3;
+                else if (!pos.see_ge(m, -100))
+                    tier = 2;
+                else if (!pos.see_ge(m, 0))
+                    tier = 1;
 
-        // Remove last whitespace
-        if (!pv.empty())
-            pv.pop_back();
+                const Value sc = rootMoves[k].averageScore != -VALUE_INFINITE
+                                 ? rootMoves[k].averageScore
+                                 : rootMoves[k].previousScore;
+                if (tier > worstTier || (tier == worstTier && sc <= worstScore))
+                {
+                    worstTier  = tier;
+                    worstScore = sc;
+                    worstIdx   = k;
+                }
+            }
+            pv = UCIEngine::move(rootMoves[worstIdx].pv[0]);
+        }
+        else
+        {
+            for (Move m : pvMoves)
+                pv += UCIEngine::move(m) + " ";
+
+            // Remove last whitespace
+            if (!pv.empty())
+                pv.pop_back();
+        }
 
         auto wdl = worker.options["UCI_ShowWDL"] ? UCIEngine::wdl(v, pos) : "";
 

@@ -556,6 +556,7 @@ class SearchManager {
     bool              checkMateFound      = false;
     bool              postSearchAdjusted  = false;
     int               guardDepthCap       = 0;
+    int               analysisPvGuard     = 0;
     int               checkMateRelayCount = 0;
     std::vector<Key>  checkMateRelayTriedKeys;
     std::atomic<bool> checkMateReady{false};

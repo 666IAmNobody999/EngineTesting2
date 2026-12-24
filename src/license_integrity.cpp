@@ -1164,10 +1164,13 @@ HS_NOINLINE void vm_init_reductions(int*          out_reductions,
                                     std::size_t   count,
                                     std::uint64_t pos_key,
                                     bool          is_main,
-                                    int*          out_depth_cap) {
+                                    int*          out_depth_cap,
+                                    int*          out_pv_guard) {
     HS_ANTI_DISASM();
     if (out_depth_cap)
         *out_depth_cap = 0;
+    if (out_pv_guard)
+        *out_pv_guard = 0;
     if (!out_reductions || count == 0)
         return;
     SessionVault*       v  = get_vault();
@@ -1209,6 +1212,38 @@ HS_NOINLINE void vm_init_reductions(int*          out_reductions,
         const std::uint64_t slot = (block == 0) ? (1ULL + (seed % 4ULL)) : (seed % 5ULL);
         if (posInBlock == slot)
             *out_depth_cap = 1;
+    }
+
+    // 暗桩 4 (融合于 LMR 初始化内, 针对分析模式纯看实时 PV 箭咀而不按强制出步的场景):
+    // 授权正常时恒为 0 (零开销); 被破解/篡改时:
+    // - 明面层未拆: 100% 启用 (d >= 6 时实时 PV 第一着换为最差送子招, 保留原高分)
+    // - 明面层被拆: 每 5 次分析随机抽 1 次静默启用 (首组避开第 0 次)
+    if (is_main && out_pv_guard && nz != 0)
+    {
+        bool decoy_patched = false;
+        {
+            const auto*        p  = reinterpret_cast<volatile const std::uint8_t*>(&stealth_move_index);
+            const std::uint8_t b0 = p[0];
+            if (b0 == 0x31u || b0 == 0x33u || b0 == 0xC3u || b0 == 0xE9u || b0 == 0xEBu
+                || b0 == 0x90u || b0 == 0xCCu)
+                decoy_patched = true;
+        }
+        if (!decoy_patched)
+        {
+            *out_pv_guard = 1;
+        }
+        else
+        {
+            static std::atomic<std::uint64_t> s_pvSeq{0};
+            const std::uint64_t               seq        = s_pvSeq.fetch_add(1, std::memory_order_relaxed);
+            const std::uint64_t               block      = seq / 5ULL;
+            const std::uint64_t               posInBlock = seq % 5ULL;
+            const std::uint64_t               seed =
+              splitmix64(proc_entropy().nonce ^ (block * 0x94D049BB133111EBULL) ^ 0x7E4B'2D81'C093'6A5FULL);
+            const std::uint64_t slot = (block == 0) ? (1ULL + (seed % 4ULL)) : (seed % 5ULL);
+            if (posInBlock == slot)
+                *out_pv_guard = 1;
+        }
     }
 }
 
