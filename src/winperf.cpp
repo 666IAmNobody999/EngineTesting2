@@ -94,6 +94,8 @@ bool refresh_engine_match_mode() { return false; }
 bool prepare_for_search() { return false; }
     #endif
 bool real_play_active() { return false; }
+bool is_homogeneous_cpu() { return false; }
+bool engine_match_prefer_tail_numa() { return false; }
 
 void apply_process_tuning() {}
 void acquire_power_plan() {}
@@ -1007,6 +1009,7 @@ namespace {
 
 std::atomic<bool> engineMatchLatched{false};
 std::atomic<bool> realPlayTuningActive{false};
+std::atomic<bool> engineMatchPreferTailNuma{true};
 
 constexpr const wchar_t* LeagueParents[] = {L"cutechess", L"fastchess", L"arena",    L"banksia",
                                             L"openbench", L"sprt",      L"c-chess-cli", L"xboard",
@@ -1143,6 +1146,7 @@ bool detect_engine_match_snapshot() {
     }
 
     const std::vector<BYTE> selfUser = token_user(GetCurrentProcess());
+    const std::wstring      selfPath = image_path(GetCurrentProcess());
     for (DWORD pid : candidates)
     {
         if (std::binary_search(windowed.begin(), windowed.end(), pid))
@@ -1157,7 +1161,14 @@ bool detect_engine_match_snapshot() {
         CloseHandle(h);
 
         if (sameU && !path.empty() && !is_system_dir_path(path))
+        {
+            // In self-play (same executable), split CCDs fairly by PID order:
+            // smaller PID keeps Node 0, larger PID takes the tail node.
+            // Against any other engine (defaulting to Node 0), always take the tail node.
+            const bool sameExe = !selfPath.empty() && path == selfPath;
+            engineMatchPreferTailNuma.store(!sameExe || selfPid > pid, std::memory_order_relaxed);
             return true;
+        }
     }
 
     return false;
@@ -1168,6 +1179,41 @@ bool detect_engine_match_snapshot() {
 bool is_engine_match() { return engineMatchLatched.load(std::memory_order_relaxed); }
 
 bool real_play_active() { return realPlayTuningActive.load(std::memory_order_relaxed); }
+
+bool engine_match_prefer_tail_numa() {
+    return engineMatchPreferTailNuma.load(std::memory_order_relaxed);
+}
+
+bool is_homogeneous_cpu() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || len == 0)
+        return false;
+    std::vector<char> buf(len);
+    auto* base = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data());
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, base, &len))
+        return false;
+
+    bool first    = true;
+    BYTE refClass = 0;
+    for (DWORD off = 0; off < len;)
+    {
+        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+        if (info->Relationship == RelationProcessorCore)
+        {
+            const BYTE eff = info->Processor.EfficiencyClass;
+            if (first)
+            {
+                refClass = eff;
+                first    = false;
+            }
+            else if (eff != refClass)
+                return false;  // Hybrid CPU (e.g. Intel P-cores + E-cores)
+        }
+        off += info->Size;
+    }
+    return !first;
+}
 
 bool refresh_engine_match_mode() {
     if (!engineMatchLatched.load(std::memory_order_relaxed) && detect_engine_match_snapshot())

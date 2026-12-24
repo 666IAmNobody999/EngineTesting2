@@ -700,6 +700,30 @@ class NumaConfig {
 
     NumaIndex num_numa_nodes() const { return nodes.size(); }
 
+    usize node_size(NumaIndex idx) const { return idx < nodes.size() ? nodes[idx].size() : 0; }
+
+    void rebuild_node_by_cpu() {
+        nodeByCpu.clear();
+        for (NumaIndex n = 0; n < nodes.size(); ++n)
+            for (CpuIndex c : nodes[n])
+                nodeByCpu[c] = n;
+    }
+
+    void reverse_nodes() {
+        std::reverse(nodes.begin(), nodes.end());
+        rebuild_node_by_cpu();
+    }
+
+    void restrict_to_node(NumaIndex idx) {
+        if (idx >= nodes.size())
+            return;
+        auto kept = std::move(nodes[idx]);
+        nodes.clear();
+        nodes.push_back(std::move(kept));
+        customAffinity = true;
+        rebuild_node_by_cpu();
+    }
+
     CpuIndex num_cpus_in_numa_node(NumaIndex n) const {
         assert(n < nodes.size());
         return nodes[n].size();

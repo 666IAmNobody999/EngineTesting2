@@ -723,108 +723,15 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
 
-    // Search Algorithm: no UCI option, chosen for every go by
-    // Engine::choose_search_algorithm().
-
-    // Attack Mode: Best Move (normal) / Bare King / Forced Draw / DoubleIronSlider. The shaped values
-    // of Bare King live in the transposition table, so switching modes clears it.
     options.add(  //
-      "Attack Mode",
-#ifdef HS_DEFAULT_ATTACK_HUMANKILLER
-      Option("HumanKiller var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
-             "HumanKiller",
-#elif defined(HS_DEFAULT_ATTACK_HUMANSWEEPER)
-      Option("HumanSweeper var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
-             "HumanSweeper",
-#elif defined(HS_DEFAULT_ATTACK_FORCEDDRAW)
-      Option("ForcedDraw var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
-             "ForcedDraw",
+      "ScoreType",
+#ifdef HS_YITIAN_EDITION
+      Option("Elo var Elo var WinRate", "Elo", [](const Option& o) {
 #else
-      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
-             "BestMove",
+      Option("WinRate var Elo var WinRate", "WinRate", [](const Option& o) {
 #endif
-             [this](const Option& o) {
-                 Search::Attack::killerFull = false;
-                 lastBareKing               = false;
-                 lastBareKingSide           = -1;
-                 advantageDrawActive        = false;
-                 advantageDrawColor         = COLOR_NB;
-                 sync_draw_rule(false);
-                 const bool newIron = (o == "IronPawn");
-                 if (newIron != RuleConfig::ironPawnMode)
-                 {
-                     RuleConfig::ironPawnMode = newIron;
-                     if (!lastFen.empty())
-                     {
-                         auto fenCopy   = lastFen;
-                         auto movesCopy = lastMoves;
-                         set_position(fenCopy, movesCopy);
-                     }
-                 }
-                 search_clear();
-                 return std::nullopt;
-             }));
-
-    // Avoid_Repetition: in normal play (including BestMove), a root move that
-    // repeats a position with no check / evasion in the cycle (idle repetition)
-    // is avoided while clearly better unless every other move is mated.
-    // Automatically disabled in BestMove when an engine match / league / Elo
-    // test is detected (WinPerf::is_engine_match()), and always disabled in
-    // Forced Draw. Forbidden perpetual checks or chases of the opponent are
-    // judged by the rules first and unaffected.
-    options.add(  //
-      "Avoid_Repetition", Option(true));
-
-    // Avoid_Exchange: when enabled and at least +100 cp ahead, penalizes lines
-    // where both sides trade major pieces (rooks, knights, cannons), steering
-    // away from voluntary exchanges while still allowing free captures, forced
-    // recaptures, and forced checkmates. Automatically disabled in BareKing,
-    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
-    // BestMove when an engine match / league / Elo test is detected
-    // (WinPerf::is_engine_match()).
-    options.add(  //
-      "Avoid_Exchange", Option(false, [this](const Option&) {
-          lastAvoidExchangeSig = -1;
-          search_clear();
-          return std::nullopt;
-      }));
-
-    // Avoid_Chasing: when enabled and at least +100 cp ahead, prefers avoiding
-    // voluntary non-capture moves and lines that newly attack opponent major
-    // pieces (rooks, knights, cannons), making play more conservative while
-    // leaving captures unrestricted. Automatically disabled in BareKing,
-    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
-    // BestMove when an engine match / league / Elo test is detected
-    // (WinPerf::is_engine_match()).
-    options.add(  //
-      "Avoid_Chasing", Option(false, [this](const Option&) {
-          lastAvoidChasingSide = -1;
-          search_clear();
-          return std::nullopt;
-      }));
-
-    // Avoid_Sixty_Move_Draw: when materially ahead and the natural-move limit is
-    // a few plies away, only captures (or moves that offer the opponent a capture)
-    // are searched, skipping those that lose by force or by more than 200 cp.
-    //  * HumanLike / HumanKiller / HumanLikeBareKing: always (any time control,
-    //    pondering or not),
-    //    whatever the option;
-    //  * BestMove / BareKing: only when true, and only at 0-1 s per move, a 1 minute
-    //    game without increment, or in analysis;
-    //  * Forced Draw: never.
-    options.add(  //
-      "Avoid_Sixty_Move_Draw", Option(true));
-
-    // Avoid_AdvDraw: when enabled (default true, and forced on in engine matches)
-    // and Draw Rule is None, automatically switches to DrawAsOpponentWin once the
-    // engine is >= +100 cp ahead (hysteresis: stays active until score drops <= 0 cp),
-    // with a safety fallback back to DrawRule::NONE if the search drops below -100 cp
-    // or is mated (never sacrificing material to avoid a forced draw). Permanently
-    // disabled in ForcedDraw mode.
-    options.add(  //
-      "Avoid_AdvDraw", Option(true, [this](const Option&) {
-          advantageDrawActive = false;
-          sync_draw_rule();
+          UCIEngine::scoreTypeMode = o == "WinRate" ? UCIEngine::ScoreTypeMode::WinRate
+                                                    : UCIEngine::ScoreTypeMode::Elo;
           return std::nullopt;
       }));
 
@@ -889,11 +796,47 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
                  return std::nullopt;
              }));
 
+    // Search Algorithm: no UCI option, chosen for every go by
+    // Engine::choose_search_algorithm().
+
+    // Attack Mode: Best Move (normal) / Bare King / Forced Draw / DoubleIronSlider. The shaped values
+    // of Bare King live in the transposition table, so switching modes clears it.
     options.add(  //
-      "Mate Threat Depth", Option(4, 0, 10, [](const Option& o) {
-          RuleConfig::mateThreatDepth = int(o);
-          return std::nullopt;
-      }));
+      "Attack Mode",
+#ifdef HS_DEFAULT_ATTACK_HUMANKILLER
+      Option("HumanKiller var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "HumanKiller",
+#elif defined(HS_DEFAULT_ATTACK_HUMANSWEEPER)
+      Option("HumanSweeper var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "HumanSweeper",
+#elif defined(HS_DEFAULT_ATTACK_FORCEDDRAW)
+      Option("ForcedDraw var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "ForcedDraw",
+#else
+      Option("BestMove var BestMove var BareKing var HumanLike var HumanKiller var HumanSweeper var HumanLikeBareKing var ForcedDraw var IronPawn var DoubleIronSlider",
+             "BestMove",
+#endif
+             [this](const Option& o) {
+                 Search::Attack::killerFull = false;
+                 lastBareKing               = false;
+                 lastBareKingSide           = -1;
+                 advantageDrawActive        = false;
+                 advantageDrawColor         = COLOR_NB;
+                 sync_draw_rule(false);
+                 const bool newIron = (o == "IronPawn");
+                 if (newIron != RuleConfig::ironPawnMode)
+                 {
+                     RuleConfig::ironPawnMode = newIron;
+                     if (!lastFen.empty())
+                     {
+                         auto fenCopy   = lastFen;
+                         auto movesCopy = lastMoves;
+                         set_position(fenCopy, movesCopy);
+                     }
+                 }
+                 search_clear();
+                 return std::nullopt;
+             }));
 
     options.add(  //
       "Draw Rule",
@@ -911,6 +854,75 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
             sync_draw_rule();
             return std::nullopt;
         }));
+
+    // Avoid_AdvDraw: when enabled (default true, and forced on in engine matches)
+    // and Draw Rule is None, automatically switches to DrawAsOpponentWin once the
+    // engine is >= +100 cp ahead (hysteresis: stays active until score drops <= 0 cp),
+    // with a safety fallback back to DrawRule::NONE if the search drops below -100 cp
+    // or is mated (never sacrificing material to avoid a forced draw). Permanently
+    // disabled in ForcedDraw mode.
+    options.add(  //
+      "Avoid_AdvDraw", Option(true, [this](const Option&) {
+          advantageDrawActive = false;
+          sync_draw_rule();
+          return std::nullopt;
+      }));
+
+    // Avoid_Repetition: in normal play (including BestMove), a root move that
+    // repeats a position with no check / evasion in the cycle (idle repetition)
+    // is avoided while clearly better unless every other move is mated.
+    // Automatically disabled in BestMove when an engine match / league / Elo
+    // test is detected (WinPerf::is_engine_match()), and always disabled in
+    // Forced Draw. Forbidden perpetual checks or chases of the opponent are
+    // judged by the rules first and unaffected.
+    options.add(  //
+      "Avoid_Repetition", Option(true));
+
+    // Avoid_Exchange: when enabled and at least +100 cp ahead, penalizes lines
+    // where both sides trade major pieces (rooks, knights, cannons), steering
+    // away from voluntary exchanges while still allowing free captures, forced
+    // recaptures, and forced checkmates. Automatically disabled in BareKing,
+    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
+    // BestMove when an engine match / league / Elo test is detected
+    // (WinPerf::is_engine_match()).
+    options.add(  //
+      "Avoid_Exchange", Option(false, [this](const Option&) {
+          lastAvoidExchangeSig = -1;
+          search_clear();
+          return std::nullopt;
+      }));
+
+    // Avoid_Chasing: when enabled and at least +100 cp ahead, prefers avoiding
+    // voluntary non-capture moves and lines that newly attack opponent major
+    // pieces (rooks, knights, cannons), making play more conservative while
+    // leaving captures unrestricted. Automatically disabled in BareKing,
+    // HumanLikeBareKing, ForcedDraw, IronPawn, and DoubleIronSlider, and in
+    // BestMove when an engine match / league / Elo test is detected
+    // (WinPerf::is_engine_match()).
+    options.add(  //
+      "Avoid_Chasing", Option(false, [this](const Option&) {
+          lastAvoidChasingSide = -1;
+          search_clear();
+          return std::nullopt;
+      }));
+
+    // Avoid_Sixty_Move_Draw: when materially ahead and the natural-move limit is
+    // a few plies away, only captures (or moves that offer the opponent a capture)
+    // are searched, skipping those that lose by force or by more than 200 cp.
+    //  * HumanLike / HumanKiller / HumanLikeBareKing: always (any time control,
+    //    pondering or not),
+    //    whatever the option;
+    //  * BestMove / BareKing: only when true, and only at 0-1 s per move, a 1 minute
+    //    game without increment, or in analysis;
+    //  * Forced Draw: never.
+    options.add(  //
+      "Avoid_Sixty_Move_Draw", Option(true));
+
+    options.add(  //
+      "Mate Threat Depth", Option(4, 0, 10, [](const Option& o) {
+          RuleConfig::mateThreatDepth = int(o);
+          return std::nullopt;
+      }));
 
     options.add(  //
       "Sixty Move Rule", Option(true, [this](const Option& o) {
@@ -935,20 +947,6 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
           return std::nullopt;
       }));
 
-    options.add(  //
-      "ScoreType",
-#ifdef HS_YITIAN_EDITION
-      Option("Elo var Elo var WinRate", "Elo", [](const Option& o) {
-#else
-      Option("WinRate var Elo var WinRate", "WinRate", [](const Option& o) {
-#endif
-          UCIEngine::scoreTypeMode = o == "WinRate" ? UCIEngine::ScoreTypeMode::WinRate
-                                                    : UCIEngine::ScoreTypeMode::Elo;
-          return std::nullopt;
-      }));
-	  
-    options.add("UCI_ShowWDL", Option(true));
-	  
     options.add("Skill Level", Option(20, 0, 20));
 
     options.add("UCI_LimitStrength", Option(false));
@@ -981,6 +979,8 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     // strength-handicap options.
     options.add("EGTB Support", Option(true));
     options.add("EGTB Metric", Option("DTM var DTM var DTC", "DTM"));
+
+    options.add("UCI_ShowWDL", Option(true));
 
     options.add(  //
       "EvalFile", Option(EvalFileDefaultName " var " EvalFileDefaultName, EvalFileDefaultName,
@@ -1100,10 +1100,32 @@ void Engine::go(Search::LimitsType& limits) {
 
     if (!limits.forceImproved)
         WinPerf::prepare_for_search();
-    if (threads.sync_core_pins())
+    bool recreateThreads = threads.sync_core_pins();
+    if (WinPerf::is_engine_match() && !engineMatchNumaApplied)
     {
-        // Recreate worker threads without SetThreadIdealProcessorEx hints so
-        // engine-match scheduling matches official Pikafish while keeping TT intact.
+        engineMatchNumaApplied = true;
+        if (std::string(options["NumaPolicy"]) == "auto" && WinPerf::is_homogeneous_cpu())
+        {
+            NumaConfig cfg = NumaConfig::from_system(DefaultNumaPolicy);
+            if (cfg.num_numa_nodes() > 1)
+            {
+                const bool      preferTail = WinPerf::engine_match_prefer_tail_numa();
+                const usize     numThreads = usize(options["Threads"]);
+                const NumaIndex target =
+                  preferTail ? NumaIndex(cfg.num_numa_nodes() - 1) : NumaIndex(0);
+                if (numThreads > 1 && numThreads <= cfg.node_size(target) / 2)
+                    cfg.restrict_to_node(target);
+                else if (preferTail)
+                    cfg.reverse_nodes();
+                numaContext.set_numa_config(std::move(cfg));
+                recreateThreads = true;
+            }
+        }
+    }
+    if (recreateThreads)
+    {
+        // Recreate worker threads for engine-match scheduling / NUMA node avoidance
+        // while keeping TT intact.
         threads.set(numaContext.get_numa_config(), {options, threads, tt, sharedHists, network},
                     updateContext);
         threads.ensure_network_replicated();
@@ -1705,6 +1727,7 @@ void Engine::sync_draw_rule(bool fullClear) {
 // modifiers
 
 bool Engine::set_numa_config_from_option(const std::string& o) {
+    engineMatchNumaApplied = false;
     if (o == "auto" || o == "system")
     {
         numaContext.set_numa_config(NumaConfig::from_system(DefaultNumaPolicy));
@@ -1733,6 +1756,7 @@ bool Engine::set_numa_config_from_option(const std::string& o) {
 }
 
 void Engine::resize_threads() {
+    engineMatchNumaApplied = false;
     threads.stop = true;
     if (threads.num_threads() > 0)
         wait_for_search_finished();

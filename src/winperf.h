@@ -72,6 +72,8 @@ bool is_engine_match();
 bool refresh_engine_match_mode();
 bool prepare_for_search();
 bool real_play_active();
+bool is_homogeneous_cpu();
+bool engine_match_prefer_tail_numa();
 
 void apply_process_tuning();
 void acquire_power_plan();

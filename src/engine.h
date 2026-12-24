@@ -181,6 +181,7 @@ class Engine {
     DrawRuleOption drawRuleOption      = DrawRuleOption::NONE;
     bool           advantageDrawActive = false;
     Color          advantageDrawColor  = COLOR_NB;
+    bool           engineMatchNumaApplied = false;
 };
 
 }  // namespace Stockfish
