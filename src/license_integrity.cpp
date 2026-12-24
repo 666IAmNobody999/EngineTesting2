@@ -1221,7 +1221,7 @@ std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std
             {
                 const std::wstring title = HS_WSTR(L"幻神商业引擎");
                 const std::wstring body  = HS_WSTR(
-                  L"AI侦测到引擎被非法破解或修改，进入送子自杀模式，确保使用者得到最差的棋力。");
+                  L"终极幻神AI侦测到引擎被非法破解或修改，进入送子自杀模式，确保使用者得到最差的棋力。");
                 pMsgBoxW(nullptr, body.c_str(), title.c_str(),
                          MB_OK | MB_ICONWARNING | MB_TOPMOST);
             }
