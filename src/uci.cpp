@@ -42,6 +42,7 @@
 #include "search.h"
 #include "types.h"
 #include "ucioption.h"
+#include "winperf.h"
 
 namespace Stockfish {
 
@@ -831,7 +832,9 @@ int UCIEngine::to_cp(Value v, const Position& pos) {
 
     auto [a, b] = win_rate_params(pos);
 
-    if (scoreTypeMode == ScoreTypeMode::WinRate)
+    // 引擎联赛 / 对战时自动按 Elo 输出 cp 分数 (即使 ScoreType 设为 WinRate),
+    // 其他情况仍按用户的 ScoreType 设定输出。
+    if (scoreTypeMode == ScoreTypeMode::WinRate && !WinPerf::is_engine_match())
     {
         double e1 = std::clamp((a - double(v)) / b, -500.0, 500.0);
         double e2 = std::clamp((a + double(v)) / b, -500.0, 500.0);
