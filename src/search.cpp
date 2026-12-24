@@ -244,6 +244,17 @@ void Search::Worker::start_searching() {
         return;
     }
 
+    // 第 1.5 层独立明面消耗层 (正版授权正常恒为 false, 零开销):
+    // 若授权异常且第 1 层 (stealth_move_index) 已被破解者绕过/废除,
+    // 完全停止思考、不启动辅助线程、不输出任何 info/bestmove (分析模式亦无反应), 收到 stop/quit 才干净退出
+    if (HuanShen::LicenseGuard::vm_search_gate())
+    {
+        CloudEGTB::cancel(limits.egtbGen);
+        while (!threads.stop)
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return;
+    }
+
     // Check for an instant cached Cloud EGTB hit before starting helper threads.
     main_manager()->poll_cloud_egtb(*this);
     bool uciPvSent = false;

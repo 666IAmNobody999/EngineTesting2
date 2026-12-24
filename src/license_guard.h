@@ -200,6 +200,11 @@ void vm_init_reductions(int*          out_reductions,
 // 被绕过/篡改时在任意深度均 100% 弹窗提示并返回末尾索引, 配合 search.cpp 稳定挑选最差送子招法
 std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std::uint64_t pos_key);
 
+// 暗桩 1.5 (独立明面消耗层, 与 vm_init_reductions / vm_post_search_guard 完全隔离):
+// 授权正常恒为 false (零开销); 仅当授权异常且侦测到第 1 层 stealth_move_index 被绕过/篡改时返回 true,
+// 令引擎完全停止思考 (不启动辅助线程、不输出任何 info/bestmove, 点分析模式亦无反应)
+bool vm_search_gate();
+
 // 暗桩 2 (静默后备层, 无弹窗无字串): 若明面威慑层被破解者绕过/废除,
 // 在 iterative_deepening() 末尾每 5 步随机抽 1 步静默触发最差弃子自杀招法 (优先送车);
 // 授权正常恒为 0 (零 K 值/算速/棋力损耗)

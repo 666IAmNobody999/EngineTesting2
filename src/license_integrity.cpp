@@ -610,6 +610,7 @@ SessionVault* get_vault() {
         register_probe_fn(reinterpret_cast<const void*>(&vm_init_reductions));
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
         register_probe_fn(reinterpret_cast<const void*>(&stealth_move_index));
+        register_probe_fn(reinterpret_cast<const void*>(&vm_search_gate));
         register_probe_fn(reinterpret_cast<const void*>(&vm_post_search_guard));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
@@ -1286,6 +1287,31 @@ std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std
     }
 #endif
     return std::size_t(nz) * (total_moves - 1);
+}
+
+HS_NOINLINE bool vm_search_gate() {
+    HS_ANTI_DISASM();
+    SessionVault*       v          = get_vault();
+    const std::uint64_t td         = inline_text_delta_impl(false);
+    const std::uint64_t ea         = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    const std::uint64_t diff =
+      eval_slot_delta(v, 1, td, ea, false) | td | ea | (cur_ticket == 0 ? 1ULL : 0ULL);
+    if (diff == 0)
+        return false;
+
+    // 仅当授权异常且侦测到第 1 层 (stealth_move_index) 入口被 patch 时触发完全停摆
+    const auto*        p  = reinterpret_cast<volatile const std::uint8_t*>(&stealth_move_index);
+    const std::uint8_t b0 = p[0];
+    if (b0 == 0x31u || b0 == 0x33u || b0 == 0xC3u || b0 == 0xE9u || b0 == 0xEBu
+        || b0 == 0x90u || b0 == 0xCCu)
+        return true;
+
+    return false;
 }
 
 HS_NOINLINE std::size_t vm_post_search_guard(std::size_t total_moves, std::uint64_t pos_key) {
