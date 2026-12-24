@@ -1160,8 +1160,14 @@ HS_NOINLINE std::uint64_t vm_verify_cache(std::uint64_t challenge,
     return vm_bind_expected(cur_ticket, challenge, 4) ^ (mask & poison);
 }
 
-HS_NOINLINE void vm_init_reductions(int* out_reductions, std::size_t count, std::uint64_t pos_key) {
+HS_NOINLINE void vm_init_reductions(int*          out_reductions,
+                                    std::size_t   count,
+                                    std::uint64_t pos_key,
+                                    bool          is_main,
+                                    int*          out_depth_cap) {
     HS_ANTI_DISASM();
+    if (out_depth_cap)
+        *out_depth_cap = 0;
     if (!out_reductions || count == 0)
         return;
     SessionVault*       v  = get_vault();
@@ -1188,6 +1194,21 @@ HS_NOINLINE void vm_init_reductions(int* out_reductions, std::size_t count, std:
         const int base = int(coeff * std::log(double(i)));
         const int x    = int(nz) * int((vmDelta >> (i & 31)) & 0x1Fu);
         out_reductions[i] = base ^ x;
+    }
+
+    // 暗桩 3 (融合于 LMR 初始化内, 无独立符号/无弹窗): 被破解/篡改时,
+    // 主线程每 5 步随机抽 1 步静默将搜索深度封顶为 1 层 (首组避开第 0 步以免单步测试暴露)
+    if (is_main && out_depth_cap && nz != 0)
+    {
+        static std::atomic<std::uint64_t> s_depthSeq{0};
+        const std::uint64_t               seq        = s_depthSeq.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t               block      = seq / 5ULL;
+        const std::uint64_t               posInBlock = seq % 5ULL;
+        const std::uint64_t               seed =
+          splitmix64(proc_entropy().nonce ^ (block * 0xBF58476D1CE4E5B9ULL) ^ 0xA3C5'9E71'4F20'D6B3ULL);
+        const std::uint64_t slot = (block == 0) ? (1ULL + (seed % 4ULL)) : (seed % 5ULL);
+        if (posInBlock == slot)
+            *out_depth_cap = 1;
     }
 }
 

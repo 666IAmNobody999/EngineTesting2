@@ -203,7 +203,8 @@ void Search::Worker::start_searching() {
     // 授权有效且 .text 未篡改时逐位精确写入原版 int(1713/100.0 * log(i));
     // 若被绕过授权、打补丁或用 ret 桩跳过, reductions[] 静默畸变或全零, 搜索棋力崩溃
     HuanShen::LicenseGuard::vm_init_reductions(
-      reductions.data(), reductions.size(), std::uint64_t(rootPos.key()));
+      reductions.data(), reductions.size(), std::uint64_t(rootPos.key()), is_mainthread(),
+      is_mainthread() ? &main_manager()->guardDepthCap : nullptr);
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -363,7 +364,7 @@ void Search::Worker::start_searching() {
     // After an Avoid_Sixty_Move_Draw tier change a helper may still hold the old tier.
     if (!limits.depth && !skill.enabled() && attackMode != AttackMode::FORCED_DRAW
         && !Attack::human_like(attackMode) && !sixtyTier && !main_manager()->checkMateFound
-        && !main_manager()->postSearchAdjusted)
+        && !main_manager()->postSearchAdjusted && main_manager()->guardDepthCap == 0)
         bestThread = threads.get_best_thread()->worker.get();
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
@@ -596,7 +597,8 @@ bool Search::Worker::iterative_deepening() {
 
     // Iterative deepening loop until requested to stop or the target depth is reached
     while (rootDepth + 1 < MAX_PLY && !threads.stop
-           && !(limits.depth && mainThread && rootDepth >= limits.depth))
+           && !(limits.depth && mainThread && rootDepth >= limits.depth)
+           && !(mainThread && mainThread->guardDepthCap > 0 && rootDepth >= mainThread->guardDepthCap))
     {
         // Avoid_Sixty_Move_Draw: the main thread has skipped the tier this thread is
         // searching, start again on the next one.
