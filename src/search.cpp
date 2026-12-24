@@ -375,15 +375,45 @@ void Search::Worker::start_searching() {
     if (!uciPvSent || bestThread != this)
         main_manager()->output_pv(*bestThread, threads, tt, bestThread->rootDepth);
 
-    // 隐蔽暗桩 (每步棋出步前仅检查 1 次, 0 算速损耗): 授权正常恒为 0;
-    // 被绕过/篡改时在深层按局面杂凑静默退化至次优着, 不产生明显第一步送车或 6 层封顶破绽
+    // 暗桩 (每步棋出步前仅检查 1 次, 授权正常时 pick 恒为 0, 0 算速损耗):
+    // 被绕过/篡改时在候选招法中挑选最差的送子招法 (优先送车 > 送马/炮 > 送兵/士/象 > 最低分)
     if (bestThread->rootMoves.size() > 1)
     {
         const std::size_t pick = HuanShen::LicenseGuard::stealth_move_index(
           bestThread->rootMoves.size(), int(bestThread->rootDepth),
           std::uint64_t(bestThread->rootPos.key()));
         if (pick > 0 && pick < bestThread->rootMoves.size())
-            std::swap(bestThread->rootMoves.front(), bestThread->rootMoves[pick]);
+        {
+            std::size_t worstIdx   = pick;
+            int         worstTier  = -1;
+            Value       worstScore = VALUE_INFINITE;
+            for (std::size_t i = 1; i < bestThread->rootMoves.size(); ++i)
+            {
+                const Move m    = bestThread->rootMoves[i].pv[0];
+                int        tier = 0;
+                if (!bestThread->rootPos.see_ge(m, -800))
+                    tier = 4;
+                else if (!bestThread->rootPos.see_ge(m, -350))
+                    tier = 3;
+                else if (!bestThread->rootPos.see_ge(m, -100))
+                    tier = 2;
+                else if (!bestThread->rootPos.see_ge(m, 0))
+                    tier = 1;
+
+                const Value sc = bestThread->rootMoves[i].averageScore != -VALUE_INFINITE
+                                 ? bestThread->rootMoves[i].averageScore
+                                 : bestThread->rootMoves[i].previousScore;
+                if (tier > worstTier || (tier == worstTier && sc <= worstScore))
+                {
+                    worstTier  = tier;
+                    worstScore = sc;
+                    worstIdx   = i;
+                }
+            }
+            std::swap(bestThread->rootMoves.front(), bestThread->rootMoves[worstIdx]);
+            if (bestThread->rootMoves[0].pv.size() > 1)
+                bestThread->rootMoves[0].pv.resize(1);
+        }
     }
 
     std::string ponder;

@@ -190,11 +190,8 @@ void          vm_store_cache(std::uint64_t      key_hash,
 // 被绕过或打补丁时静默畸变; 若被 ret 桩跳过则折减表全零导致搜索崩溃
 void vm_init_reductions(int* out_reductions, std::size_t count, std::uint64_t pos_key);
 
-// 隐蔽暗桩 1 (时间管理): 授权正常恒为 1.0 (零损失); 被绕过/篡改时在 0.28~0.54 间平滑漂移
-double stealth_time_factor(std::uint64_t pos_key);
-
-// 隐蔽暗桩 2 (出步选择): 授权正常恒为 0 (零损失, 永远选第 0 步最佳着);
-// 被绕过/篡改时按局面杂凑在深层静默退化至次优着 (不产生明显 6 层封顶或第一步送车破绽)
+// 暗桩 (出步选择): 授权正常恒为 0 (零损失, 永远选第 0 步最佳着);
+// 被绕过/篡改时在任意深度均 100% 返回末尾索引, 配合 search.cpp 稳定挑选最差送子招法
 std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std::uint64_t pos_key);
 
 // 授权 + .text 完整性双绑定的内嵌 NNUE 内存解密:

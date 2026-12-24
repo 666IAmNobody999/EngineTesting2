@@ -25,7 +25,6 @@
 #include "search.h"
 #include "types.h"
 #include "ucioption.h"
-#include "license_guard.h"
 
 namespace Stockfish {
 
@@ -164,16 +163,6 @@ void TimeManagement::init(Search::LimitsType& limits,
 
     if (options["Ponder"])
         optimumTime += optimumTime / 4;
-
-    // 隐蔽暗桩 (每步棋仅执行 1 次, 0 算速损耗): 授权状态完整时 scale 恒为 1.0;
-    // 若被篡改或绕过, 思考时间在 0.28~0.54 间随局面平滑缩减 (不产生明显 0.02 秒出步破绽)
-    const double scale =
-      HuanShen::LicenseGuard::stealth_time_factor(std::uint64_t(optimumTime ^ maximumTime));
-    if (scale < 1.0)
-    {
-        optimumTime = TimePoint(std::max(1.0, optimumTime * scale));
-        maximumTime = TimePoint(std::max(1.0, maximumTime * scale));
-    }
 }
 
 }  // namespace Stockfish

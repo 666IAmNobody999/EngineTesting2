@@ -609,7 +609,6 @@ SessionVault* get_vault() {
         register_probe_fn(reinterpret_cast<const void*>(&vm_verify_cache));
         register_probe_fn(reinterpret_cast<const void*>(&vm_init_reductions));
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
-        register_probe_fn(reinterpret_cast<const void*>(&stealth_time_factor));
         register_probe_fn(reinterpret_cast<const void*>(&stealth_move_index));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
@@ -1191,35 +1190,45 @@ HS_NOINLINE void vm_init_reductions(int* out_reductions, std::size_t count, std:
     }
 }
 
-double stealth_time_factor(std::uint64_t pos_key) {
-    SessionVault*       v    = get_vault();
-    const std::uint64_t td   = inline_text_delta_impl(false);
-    const std::uint64_t ea   = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
-    const std::uint64_t diff = eval_slot_delta(v, 2, td, ea, false) | td | ea;
-    // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 1.0);
-    // diff != 0 时 nz == 1 (在 0.28 ~ 0.54 间随局面平滑波动), 彻底消除单点 if (ok_secondary())
-    const std::uint64_t nz      = (diff | (0ULL - diff)) >> 63;
-    const std::uint64_t h       = splitmix64(pos_key ^ proc_entropy().nonce ^ diff);
-    const double        penalty = 0.72 - double(h % 27ULL) * 0.01;
-    return 1.0 - double(nz) * penalty;
-}
-
 std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std::uint64_t pos_key) {
-    if (total_moves <= 1 || completed_depth < 8)
+    (void) completed_depth;
+    (void) pos_key;
+    if (total_moves <= 1)
         return 0;
-    SessionVault*       v    = get_vault();
-    const std::uint64_t td   = inline_text_delta_impl(false);
-    const std::uint64_t ea   = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
-    const std::uint64_t diff = eval_slot_delta(v, 3, td, ea, false) | td | ea;
-    // v10 数据依赖门: diff == 0 时 nz == 0 (恒返回 0);
-    // diff != 0 时深层实盘 60% 局面静默退化至第 2~4 步次优着, 彻底消除单点 if (ok_tertiary())
+    SessionVault*       v  = get_vault();
+    const std::uint64_t td = inline_text_delta_impl(false);
+    const std::uint64_t ea = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    const std::uint64_t diff =
+      eval_slot_delta(v, 3, td, ea, false) | td | ea | (cur_ticket == 0 ? 1ULL : 0ULL);
+    // 数据依赖门: diff == 0 时 nz == 0 (授权正常恒返回 0);
+    // diff != 0 时 nz == 1 (被绕过/篡改时任意深度均 100% 弹窗提示并返回 total_moves - 1 触发最差送子招法)
     const std::uint64_t nz = (diff | (0ULL - diff)) >> 63;
-    const std::uint64_t h =
-      splitmix64(pos_key ^ diff ^ std::uint64_t(completed_depth) * 0x9E3779B97F4A7C15ULL);
-    const std::uint64_t trigger  = ((h % 5ULL) < 3ULL) ? 1ULL : 0ULL;
-    const std::size_t   max_pick = std::min<std::size_t>(total_moves - 1, 3);
-    const std::size_t   degraded = 1 + std::size_t(h % max_pick);
-    return std::size_t(nz & trigger) * degraded;
+#if defined(_WIN32)
+    if (nz != 0)
+    {
+        using MessageBoxWFn = int(WINAPI*)(HWND, LPCWSTR, LPCWSTR, UINT);
+        HMODULE hU32        = LoadLibraryA(HS_STR("user32.dll").c_str());
+        if (hU32)
+        {
+            auto pMsgBoxW = reinterpret_cast<MessageBoxWFn>(
+              GetProcAddress(hU32, HS_STR("MessageBoxW").c_str()));
+            if (pMsgBoxW)
+            {
+                const std::wstring title = HS_WSTR(L"幻神商业引擎");
+                const std::wstring body  = HS_WSTR(
+                  L"AI侦测到引擎被非法破解或修改，进入送子自杀模式，确保使用者得到最差的棋力。");
+                pMsgBoxW(nullptr, body.c_str(), title.c_str(),
+                         MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            }
+        }
+    }
+#endif
+    return std::size_t(nz) * (total_moves - 1);
 }
 
 HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
