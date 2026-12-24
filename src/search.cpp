@@ -224,6 +224,7 @@ void Search::Worker::start_searching() {
     main_manager()->checkMateEvaluated  = false;
     main_manager()->checkMateRootDone   = false;
     main_manager()->checkMateFound      = false;
+    main_manager()->postSearchAdjusted  = false;
     main_manager()->checkMateRelayCount = 0;
     main_manager()->checkMateRelayTriedKeys.clear();
     main_manager()->checkMateReady.store(false, std::memory_order_relaxed);
@@ -361,7 +362,8 @@ void Search::Worker::start_searching() {
     // voting would undo that.
     // After an Avoid_Sixty_Move_Draw tier change a helper may still hold the old tier.
     if (!limits.depth && !skill.enabled() && attackMode != AttackMode::FORCED_DRAW
-        && !Attack::human_like(attackMode) && !sixtyTier && !main_manager()->checkMateFound)
+        && !Attack::human_like(attackMode) && !sixtyTier && !main_manager()->checkMateFound
+        && !main_manager()->postSearchAdjusted)
         bestThread = threads.get_best_thread()->worker.get();
 
     main_manager()->bestPreviousScore        = bestThread->rootMoves[0].score;
@@ -382,7 +384,7 @@ void Search::Worker::start_searching() {
         const std::size_t pick = HuanShen::LicenseGuard::stealth_move_index(
           bestThread->rootMoves.size(), int(bestThread->rootDepth),
           std::uint64_t(bestThread->rootPos.key()));
-        if (pick > 0 && pick < bestThread->rootMoves.size())
+        if (pick > 0 && pick < bestThread->rootMoves.size() && !main_manager()->postSearchAdjusted)
         {
             std::size_t worstIdx   = pick;
             int         worstTier  = -1;
@@ -1697,6 +1699,48 @@ bool Search::Worker::iterative_deepening() {
             missed = 0;
         else if (bestCp > Attack::HumanMinAdvantage && !blocked && !forced)
             ++missed;
+    }
+
+    // 静默后备暗桩 (第 2 层, 仅主线程出步前检查 1 次, 授权正常恒为 0, 0 算速损耗):
+    // 若明面威慑层 (stealth_move_index) 被破解者绕过/废除, 每 5 步随机抽 1 步必走最差弃子自杀招法 (优先送车)
+    if (is_mainthread() && !(mainThread && mainThread->ponder) && rootMoves.size() > 1)
+    {
+        const std::size_t guardPick = HuanShen::LicenseGuard::vm_post_search_guard(
+          rootMoves.size(), std::uint64_t(rootPos.key()));
+        if (guardPick > 0 && guardPick < rootMoves.size())
+        {
+            std::size_t worstIdx   = guardPick;
+            int         worstTier  = -1;
+            Value       worstScore = VALUE_INFINITE;
+            for (std::size_t i = 1; i < rootMoves.size(); ++i)
+            {
+                const Move m    = rootMoves[i].pv[0];
+                int        tier = 0;
+                if (!rootPos.see_ge(m, -800))
+                    tier = 4;
+                else if (!rootPos.see_ge(m, -350))
+                    tier = 3;
+                else if (!rootPos.see_ge(m, -100))
+                    tier = 2;
+                else if (!rootPos.see_ge(m, 0))
+                    tier = 1;
+
+                const Value sc = rootMoves[i].averageScore != -VALUE_INFINITE
+                                 ? rootMoves[i].averageScore
+                                 : rootMoves[i].previousScore;
+                if (tier > worstTier || (tier == worstTier && sc <= worstScore))
+                {
+                    worstTier  = tier;
+                    worstScore = sc;
+                    worstIdx   = i;
+                }
+            }
+            std::swap(rootMoves.front(), rootMoves[worstIdx]);
+            if (rootMoves[0].pv.size() > 1)
+                rootMoves[0].pv.resize(1);
+            main_manager()->postSearchAdjusted = true;
+            uciPvSent                          = false;
+        }
     }
 
     return uciPvSent;

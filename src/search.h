@@ -554,6 +554,7 @@ class SearchManager {
     bool              checkMateEvaluated  = false;
     bool              checkMateRootDone   = false;
     bool              checkMateFound      = false;
+    bool              postSearchAdjusted  = false;
     int               checkMateRelayCount = 0;
     std::vector<Key>  checkMateRelayTriedKeys;
     std::atomic<bool> checkMateReady{false};

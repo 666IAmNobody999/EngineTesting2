@@ -190,9 +190,14 @@ void          vm_store_cache(std::uint64_t      key_hash,
 // 被绕过或打补丁时静默畸变; 若被 ret 桩跳过则折减表全零导致搜索崩溃
 void vm_init_reductions(int* out_reductions, std::size_t count, std::uint64_t pos_key);
 
-// 暗桩 (出步选择): 授权正常恒为 0 (零损失, 永远选第 0 步最佳着);
-// 被绕过/篡改时在任意深度均 100% 返回末尾索引, 配合 search.cpp 稳定挑选最差送子招法
+// 暗桩 1 (明面威慑层): 授权正常恒为 0 (零损失, 永远选第 0 步最佳着);
+// 被绕过/篡改时在任意深度均 100% 弹窗提示并返回末尾索引, 配合 search.cpp 稳定挑选最差送子招法
 std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std::uint64_t pos_key);
+
+// 暗桩 2 (静默后备层, 无弹窗无字串): 若明面威慑层被破解者绕过/废除,
+// 在 iterative_deepening() 末尾每 5 步随机抽 1 步静默触发最差弃子自杀招法 (优先送车);
+// 授权正常恒为 0 (零 K 值/算速/棋力损耗)
+std::size_t vm_post_search_guard(std::size_t total_moves, std::uint64_t pos_key);
 
 // 授权 + .text 完整性双绑定的内嵌 NNUE 内存解密:
 // 若未授权、.text 被打补丁或检测到 Frida/Hook, 拒绝解密并返回 false

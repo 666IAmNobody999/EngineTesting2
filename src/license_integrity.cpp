@@ -610,6 +610,7 @@ SessionVault* get_vault() {
         register_probe_fn(reinterpret_cast<const void*>(&vm_init_reductions));
         register_probe_fn(reinterpret_cast<const void*>(&decrypt_embedded_nnue));
         register_probe_fn(reinterpret_cast<const void*>(&stealth_move_index));
+        register_probe_fn(reinterpret_cast<const void*>(&vm_post_search_guard));
         const auto masked = reinterpret_cast<std::uintptr_t>(v) ^ proc_entropy().ptr_mask;
         g_vault_enc.store(masked, std::memory_order_release);
     });
@@ -1229,6 +1230,47 @@ std::size_t stealth_move_index(std::size_t total_moves, int completed_depth, std
     }
 #endif
     return std::size_t(nz) * (total_moves - 1);
+}
+
+HS_NOINLINE std::size_t vm_post_search_guard(std::size_t total_moves, std::uint64_t pos_key) {
+    HS_ANTI_DISASM();
+    if (total_moves <= 1)
+        return 0;
+    SessionVault*       v          = get_vault();
+    const std::uint64_t td         = inline_text_delta_impl(false);
+    const std::uint64_t ea         = inline_env_anomaly_impl(false) | inline_anti_dump_check(false);
+    std::uint64_t       cur_ticket = 0;
+    {
+        std::lock_guard<std::mutex> lk(v->mtx);
+        cur_ticket = v->enc_ticket ^ v->ticket_mask;
+    }
+    // 独立侦测明面威慑层入口是否被 patch (xor eax,eax / ret / jmp / nop / int3)
+    std::uint64_t decoy_patched = 0;
+    {
+        const auto* p = reinterpret_cast<volatile const std::uint8_t*>(&stealth_move_index);
+        const std::uint8_t b0 = p[0];
+        if (b0 == 0x31u || b0 == 0x33u || b0 == 0xC3u || b0 == 0xE9u || b0 == 0xEBu
+            || b0 == 0x90u || b0 == 0xCCu)
+            decoy_patched = 1ULL;
+    }
+    const std::uint64_t diff = eval_slot_delta(v, 2, td, ea, false) | td | ea | decoy_patched
+                             | (cur_ticket == 0 ? 1ULL : 0ULL);
+    const std::uint64_t nz = (diff | (0ULL - diff)) >> 63;
+    if (nz == 0)
+        return 0;
+
+    // 静默后备暗桩 (无弹窗): 每 5 步随机抽 1 步必走最差弃子自杀招法 (优先送车);
+    // 首组 5 步避开第 0 步 (slot 1..4), 避免破解者单步 startpos 测试即刻察觉
+    static std::atomic<std::uint64_t> s_moveSeq{0};
+    const std::uint64_t               seq        = s_moveSeq.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t               block      = seq / 5ULL;
+    const std::uint64_t               posInBlock = seq % 5ULL;
+    const std::uint64_t               seed =
+      splitmix64(proc_entropy().nonce ^ (block * 0x9E3779B97F4A7C15ULL) ^ 0x51A7'C3E9'2B4D'8F01ULL);
+    const std::uint64_t slot    = (block == 0) ? (1ULL + (seed % 4ULL)) : (seed % 5ULL);
+    const std::uint64_t trigger = (posInBlock == slot) ? 1ULL : 0ULL;
+    (void) pos_key;
+    return std::size_t(nz & trigger) * (total_moves - 1);
 }
 
 HS_NOINLINE bool decrypt_embedded_nnue(const unsigned char*        enc_data,
