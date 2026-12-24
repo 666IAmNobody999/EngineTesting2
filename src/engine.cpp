@@ -687,17 +687,6 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     pos.set(StartFEN, &states->back());
 
     options.add(  //
-      "Machine Code", Option(HWIDLock::get_machine_code_str().c_str()));
-
-    options.add(  //
-      "License Key", Option(HWIDLock::load_saved_license().c_str(), [this](const Option& o) {
-          std::string msg;
-          if (HWIDLock::is_authorized(std::string(o), &msg) && !networkFile.current.has_value())
-              load_network(path_from_utf8(EvalFileDefaultName));
-          return msg;
-      }));
-
-    options.add(  //
       "Threads", Option(1, 1, MaxThreads, [this](const Option& o) {
           if (dirty || threads.num_threads() != usize(o))
               resize_threads();
@@ -1006,6 +995,17 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
       "Debug Log File", Option("", [](const Option& o) {
           start_logger(path_from_utf8(std::string(o)));
           return std::nullopt;
+      }));
+
+    options.add(  //
+      "Machine Code", Option(HWIDLock::get_machine_code_str().c_str()));
+
+    options.add(  //
+      "License Key", Option(HWIDLock::load_saved_license().c_str(), [this](const Option& o) {
+          std::string msg;
+          if (HWIDLock::is_authorized(std::string(o), &msg) && !networkFile.current.has_value())
+              load_network(path_from_utf8(EvalFileDefaultName));
+          return msg;
       }));
 
     // Option callbacks only run on setoption. Pull the numeric rule defaults declared
