@@ -992,8 +992,7 @@ bool Search::Worker::iterative_deepening() {
         if (lineNo == lines)
             pvIdx = lines;
 
-        const bool forgottenMate = lastBestMoveScore != -VALUE_INFINITE
-                                && is_decisive(lastBestMoveScore)
+        const bool forgottenMate = is_decisive(lastBestMoveScore)
                                 && (std::abs(rootMoves[0].score) < std::abs(lastBestMoveScore)
                                     || rootMoves[0].is_inexact());
 
@@ -2374,28 +2373,22 @@ Value Search::Worker::search(
         ss->staticEval = eval = is_valid((ss - 2)->staticEval) ? (ss - 2)->staticEval : VALUE_ZERO;
     else if (excludedMove)
         unadjustedStaticEval = eval = ss->staticEval;
-    else if (ss->ttHit)
+    else
     {
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = ttData.eval;
-        if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
-
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
+        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        ss->staticEval       = eval =
+          to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // ttValue can be used as a better position evaluation
         if (is_valid(ttData.value)
             && (ttData.bound & (ttData.value > eval ? BOUND_LOWER : BOUND_UPPER)))
             eval = ttData.value;
-    }
-    else
-    {
-        unadjustedStaticEval = evaluate(pos);
-        ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
-        ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
-                       unadjustedStaticEval, tt.generation());
+        if (!ss->ttHit)
+            ttWriter.write(posKey, VALUE_NONE, ss->ttPv, BOUND_NONE, DEPTH_UNSEARCHED, Move::none(),
+                           unadjustedStaticEval, tt.generation());
     }
 
     // Set up the improving flag, which is true if current static evaluation is
@@ -2578,7 +2571,7 @@ Value Search::Worker::search(
     // If we have a good enough capture (or queen promotion) and a reduced search
     // returns a value much above beta, we can (almost) safely prune the previous move.
     probCutBeta = beta + 252 - 66 * improving;
-    if (!ss->ccSacPly && depth >= 3 && !is_decisive(beta)
+    if (!ss->ccSacPly && depth >= 3 && beta != VALUE_INFINITE && !is_decisive(beta)
         && !(is_valid(ttData.value) && ttData.value < probCutBeta))
     {
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
@@ -2624,7 +2617,8 @@ moves_loop:  // When in check, search starts here
     // Step 13. A small ProbCut idea
     probCutBeta = beta + 470;
     if ((ttData.bound & BOUND_LOWER) && ttData.depth >= depth - 4 && ttData.value >= probCutBeta
-        && !is_decisive(beta) && is_valid(ttData.value) && !is_decisive(ttData.value) && !seekMate)
+        && beta != VALUE_INFINITE && !is_decisive(beta) && is_valid(ttData.value)
+        && !is_decisive(ttData.value) && !seekMate)
         return probCutBeta;
 
     const PieceToHistory* contHist[] = {
@@ -2765,7 +2759,8 @@ moves_loop:  // When in check, search starts here
           && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 1;
         const bool ccVsCKey = ccVsCSac || ccVsCSetup;
 
-        if (!rootNode && pos.major_material(us) && !is_loss(bestValue) && !cnVsRKeyPiece
+        if (!rootNode && pos.major_material(us) && bestValue != -VALUE_INFINITE
+            && !is_loss(bestValue) && !cnVsRKeyPiece
             && !ccVsCKey && !ss->ccSacPly)
         {
             // Skip quiet moves if movecount exceeds our threshold
@@ -2938,14 +2933,14 @@ moves_loop:  // When in check, search starts here
                     chasePen = 0;
             }
         }
-        const Value cAlpha = (chasePen && !is_decisive(alpha))
+        const Value cAlpha = (chasePen && std::abs(alpha) < VALUE_INFINITE && !is_decisive(alpha))
                                ? std::min<Value>(alpha + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
                                : alpha;
-        const Value cBeta  = (chasePen && !is_decisive(beta))
+        const Value cBeta  = (chasePen && std::abs(beta) < VALUE_INFINITE && !is_decisive(beta))
                                ? std::min<Value>(beta + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
                                : beta;
         auto apply_chase_penalty = [chasePen](Value v) -> Value {
-            return (chasePen && !is_decisive(v))
+            return (chasePen && std::abs(v) < VALUE_INFINITE && !is_decisive(v))
                      ? std::max<Value>(v - chasePen, -VALUE_MATE_IN_MAX_PLY + 1)
                      : v;
         };
@@ -3005,7 +3000,7 @@ moves_loop:  // When in check, search starts here
                     r += 1024;
             }
 
-            if (!capture && !is_decisive(alpha))
+            if (!capture && alpha != -VALUE_INFINITE && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -65, 92);
 
             // Scale up reductions for expected ALL nodes
@@ -3229,7 +3224,8 @@ moves_loop:  // When in check, search starts here
     assert(moveCount || !ss->inCheck || excludedMove || !MoveList<ALL>(pos).size());
 
     // Adjust best value for fail high cases
-    if (!is_decisive(bestValue) && bestValue > beta && !is_decisive(alpha))
+    if (!is_decisive(bestValue) && bestValue > beta && alpha != -VALUE_INFINITE
+        && !is_decisive(alpha))
         bestValue = (bestValue * depth + beta) / (depth + 1);
 
     // All legal moves have been searched: if there are no legal moves, it
@@ -3434,28 +3430,15 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     {
         const auto correctionValue = correction_value(*this, pos, ss);
 
-        if (ss->ttHit)
-        {
-            // Never assume anything about values stored in TT
-            unadjustedStaticEval = ttData.eval;
+        // Never assume anything about values stored in TT
+        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        ss->staticEval = bestValue =
+          to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
-            if (!is_valid(unadjustedStaticEval))
-                unadjustedStaticEval = evaluate(pos);
-
-            ss->staticEval = bestValue =
-              to_corrected_static_eval(unadjustedStaticEval, correctionValue);
-
-            // ttValue can be used as a better position evaluation
-            if (is_valid(ttData.value) && !is_decisive(ttData.value)
-                && (ttData.bound & (ttData.value > bestValue ? BOUND_LOWER : BOUND_UPPER)))
-                bestValue = ttData.value;
-        }
-        else
-        {
-            unadjustedStaticEval = evaluate(pos);
-            ss->staticEval       = bestValue =
-              to_corrected_static_eval(unadjustedStaticEval, correctionValue);
-        }
+        // ttValue can be used as a better position evaluation
+        if (is_valid(ttData.value) && !is_decisive(ttData.value)
+            && (ttData.bound & (ttData.value > bestValue ? BOUND_LOWER : BOUND_UPPER)))
+            bestValue = ttData.value;
 
         // Stand pat. Return immediately if static value is at least beta
         if (bestValue >= beta)
@@ -3497,10 +3480,11 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         moveCount++;
 
         // Step 6. Pruning
-        if (!is_loss(bestValue))
+        if (bestValue != -VALUE_INFINITE && !is_loss(bestValue))
         {
             // Futility pruning and moveCount pruning
-            if (!givesCheck && move.to_sq() != prevSq && !is_loss(futilityBase))
+            if (!givesCheck && move.to_sq() != prevSq && futilityBase != -VALUE_INFINITE
+                && !is_loss(futilityBase))
             {
                 if (moveCount > 2)
                     continue;
@@ -4109,7 +4093,7 @@ void SearchManager::check_time(Search::Worker& worker) {
         return;
 
     // When using nodes, ensure checking rate is not lower than 0.1% of nodes
-    callsCnt = worker.limits.nodes ? std::min(512, int(worker.limits.nodes / 1024)) : 512;
+    callsCnt = worker.limits.nodes ? int(std::min(worker.limits.nodes / 1024, u64(512))) : 512;
 
     if (worker.limits.egtbGen)
         poll_cloud_egtb(worker);
@@ -4327,7 +4311,6 @@ void SearchManager::clear() {
     bestPreviousAverageScore = VALUE_INFINITE;
     previousTimeReduction    = 0.85;
 
-    callsCnt           = 0;
     bestPreviousScore  = VALUE_INFINITE;
     originalTimeAdjust = -1;
     tm.clear();
@@ -4461,7 +4444,7 @@ bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt, Position& po
     if (!pos.rule_judge(_, 1, &tt))
     {
         auto [ttHit, ttData, ttWriter] = tt.probe(pos.key());
-        if (ttHit && ttData.move && pos.legal(ttData.move))
+        if (ttData.move && pos.legal(ttData.move))
             pv.push_back(ttData.move);
     }
 

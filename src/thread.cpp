@@ -337,6 +337,7 @@ void ThreadPool::start_thinking(Position& pos, StateListPtr& states, Search::Lim
 
     main_manager()->stopOnPonderhit = stop = false;
     main_manager()->ponder                 = limits.ponderMode;
+    main_manager()->callsCnt               = 0;
     advantageDrawFallback.store(false, std::memory_order_relaxed);
     userStopped.store(false, std::memory_order_relaxed);
 
@@ -490,12 +491,10 @@ Thread* ThreadPool::get_best_thread() const {
         const auto newThreadMoveVote  = votes[newThreadMove.pv[0]];
 
         // Aborted (d1) searches may lead to inexact win (or loss) scores.
-        const bool bestThreadDecisive = bestThreadMove.score != -VALUE_INFINITE
-                                     && is_decisive(bestThreadMove.score)
-                                     && !bestThreadMove.is_inexact();
-        const bool newThreadDecisive  = newThreadMove.score != -VALUE_INFINITE
-                                     && is_decisive(newThreadMove.score)
-                                     && !newThreadMove.is_inexact();
+        const bool bestThreadDecisive =
+          is_decisive(bestThreadMove.score) && !bestThreadMove.is_inexact();
+        const bool newThreadDecisive =
+          is_decisive(newThreadMove.score) && !newThreadMove.is_inexact();
 
         if (bestThreadDecisive)
         {
@@ -509,7 +508,7 @@ Thread* ThreadPool::get_best_thread() const {
             }
         }
         else if (newThreadDecisive
-                 || (!is_loss(newThreadMove.score)
+                 || (newThreadMove.score != -VALUE_INFINITE && !is_loss(newThreadMove.score)
                      && (newThreadMoveVote > bestThreadMoveVote
                          || (newThreadMoveVote == bestThreadMoveVote
                              && newThreadMove.pv.size() > bestThreadMove.pv.size()))))
