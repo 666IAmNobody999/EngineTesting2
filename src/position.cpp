@@ -3942,8 +3942,6 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
             // An attack the opponent walked into (献着) is therefore not a chase.
             (void) (chases & newChase[sideToMove]);
             u16 chasesU16 = u16(chases);
-            if (i == d - 2)
-                chasesU16 &= ~u16(newChase[sideToMove]);
 
             rooks[sideToMove] &= chasesU16 & flag;
             chase[sideToMove] &= chasesU16;
