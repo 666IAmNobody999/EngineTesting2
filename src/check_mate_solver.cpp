@@ -61,6 +61,7 @@ int generate_legal_checks(const Position& pos, Move* out) {
     const Bitboard occ         = pos.pieces();
     const Bitboard ourPieces   = pos.pieces(us);
     const Bitboard theirPieces = pos.pieces(them);
+    pos.ensure_extra_bitboards();
     const Bitboard blockers    = pos.blockers_for_king(them);
     const Bitboard rookCheckSq = pos.check_squares(ROOK);
 
