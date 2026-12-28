@@ -1582,7 +1582,7 @@ $(TEMP_DIR):
 	@mkdir -p $@
 
 # Download nnue files once in src/ (reused by every sub-arch via --embed-dir).
-$(NET_SENTINEL): | $(TEMP_DIR)
+$(NET_SENTINEL): evaluate.h | $(TEMP_DIR)
 	@cd $(CURDIR) && $(SHELL) ../scripts/net.sh
 	@touch $@
 
@@ -1590,7 +1590,7 @@ $(UNIVERSAL_ENTRY_OBJ): $(UNIVERSAL_ENTRY_SRC) | $(TEMP_DIR)
 	$(CXX) -O2 -std=c++20 $(mac_target_flags) $(EXTRACXXFLAGS) -c $< -o $@
 
 # Symlink tracked top-level items from src/ into temp_builds/<arch>/.
-$(TEMP_DIR)/%/.setup: | $(TEMP_DIR)
+$(TEMP_DIR)/%/.setup: Makefile $(SRCS) $(HEADERS) | $(TEMP_DIR)
 	@rm -rf $(TEMP_DIR)/$*
 	@mkdir -p $(TEMP_DIR)/$*
 	@$(foreach f,$(TRACKED_TOP),ln -s $(CURDIR)/$(f) $(TEMP_DIR)/$*/$(f);)
