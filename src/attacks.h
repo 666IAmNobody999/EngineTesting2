@@ -36,7 +36,7 @@ namespace Stockfish::Attacks {
 
 #ifdef USE_PEXT
     #define IF_NOT_PEXT(...)
-using MagicMask = u32;
+using MagicMask = u16;
 #else
     #define IF_NOT_PEXT(...) __VA_ARGS__
 using MagicMask = Bitboard;
@@ -65,15 +65,36 @@ struct Magic {
 
     Bitboard attack_bb(Bitboard occupied) const {
 #ifdef USE_PEXT
-        return pdep(attacks[index(occupied)], pseudoAttacks);
+        const u16 att = attacks[index(occupied)];
+        return (Bitboard(_pdep_u64(att >> 8, u64(pseudoAttacks >> 64))) << 64)
+             | _pdep_u64(att, u64(pseudoAttacks));
 #else
         return attacks[index(occupied)];
 #endif
     }
 };
 
-void         init();
-const Magic& magic(Square s, PieceType pt);
+void init();
+extern Magic BishopMagics[SQUARE_NB];
+extern Magic KnightMagics[SQUARE_NB];
+extern Magic KnightToMagics[SQUARE_NB];
+
+sf_always_inline const Magic& magic(Square s, PieceType pt) {
+
+    assert(is_ok(s));
+
+    switch (pt)
+    {
+    case BISHOP :
+        return BishopMagics[s];
+    case KNIGHT :
+        return KnightMagics[s];
+    case KNIGHT_TO :
+        return KnightToMagics[s];
+    default :
+        sf_unreachable();
+    }
+}
 
 extern Bitboard LineBB[SQUARE_NB][SQUARE_NB];
 extern Bitboard BetweenBB[SQUARE_NB][SQUARE_NB];
@@ -316,6 +337,22 @@ struct alignas(64) SliderMagic {
         return (Bitboard(_pdep_u64(att >> attackShift, u64(pseudoAttacks >> 64))) << 64)
              | _pdep_u64(att, u64(pseudoAttacks));
     }
+
+    sf_always_inline std::pair<Bitboard, Bitboard> attack_bb_both(Square   s,
+                                                                  Bitboard occupied) const {
+        const u64   lo       = u64(occupied);
+        const u64   hi       = u64(occupied >> 64);
+        const u32   fidx     = u32(pext(occupied, fileMask, fileShift));
+        const u32   ridx     = u32((((s >= SQ_A7) ? hi : lo) >> rankOccShift) & 0x7F);
+        const auto& filePair = (*fileAttacks)[fidx];
+        const auto& rankPair = (*rankAttacks)[ridx];
+        const u64   attR     = filePair[0] | (u64(rankPair[0]) << rankAttackShift);
+        const u64   attC     = filePair[1] | (u64(rankPair[1]) << rankAttackShift);
+        const u64   pLo      = u64(pseudoAttacks);
+        const u64   pHi      = u64(pseudoAttacks >> 64);
+        return {(Bitboard(_pdep_u64(attR >> attackShift, pHi)) << 64) | _pdep_u64(attR, pLo),
+                (Bitboard(_pdep_u64(attC >> attackShift, pHi)) << 64) | _pdep_u64(attC, pLo)};
+    }
 #else
     using PairBB = std::array<Bitboard, 2>;
 
@@ -337,6 +374,17 @@ struct alignas(64) SliderMagic {
         const u32 fidx =
           u32((((lo & u64(fileMask)) | (hi & u64(fileMask >> 64))) * fileMagic) >> 56);
         return rankAttacks[ridx][Pt == CANNON] | fileAttacks[fidx][Pt == CANNON];
+    }
+
+    sf_always_inline std::pair<Bitboard, Bitboard> attack_bb_both(Square   s,
+                                                                  Bitboard occupied) const {
+        const u64 lo   = u64(occupied);
+        const u64 hi   = u64(occupied >> 64);
+        const u32 ridx = u32((((s >= SQ_A7) ? hi : lo) >> rankOccShift) & 0x7F);
+        const u32 fidx =
+          u32((((lo & u64(fileMask)) | (hi & u64(fileMask >> 64))) * fileMagic) >> 56);
+        return {rankAttacks[ridx][0] | fileAttacks[fidx][0],
+                rankAttacks[ridx][1] | fileAttacks[fidx][1]};
     }
 #endif
 };

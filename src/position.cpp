@@ -404,10 +404,12 @@ void Position::compute_check_info() const {
     st->needFullCheck =
       checkers() || (attacks_bb(ROOK, king_square(sideToMove)) & pieces(~sideToMove, CANNON));
 
+    const auto [rookAtt, cannonAtt] = SliderMagics[ksq].attack_bb_both(ksq, pieces());
+
     st->checkSquares[PAWN]   = attacks_bb(PAWN_TO, ksq, sideToMove);
     st->checkSquares[KNIGHT] = attacks_bb(KNIGHT_TO, ksq, pieces());
-    st->checkSquares[CANNON] = attacks_bb(CANNON, ksq, pieces());
-    st->checkSquares[ROOK]   = attacks_bb(ROOK, ksq, pieces());
+    st->checkSquares[CANNON] = cannonAtt;
+    st->checkSquares[ROOK]   = rookAtt;
     st->checkSquares[KING] = st->checkSquares[ADVISOR] = st->checkSquares[BISHOP] = 0;
 
     Bitboard hollowCannons = st->checkSquares[ROOK] & pieces(sideToMove, CANNON);
@@ -608,29 +610,50 @@ string Position::fen() const {
 template<Color c>
 void Position::update_blockers() const {
 
-    Square ksq             = king_square(c);
-    st->blockersForKing[c] = 0;
-    st->pinners[~c]        = 0;
+    const Square   ksq       = king_square(c);
+    const Bitboard rookLines = attacks_bb(ROOK, ksq);
+    const Bitboard themBB    = pieces(~c);
+    const Bitboard usBB      = pieces(c);
+    const Bitboard allPieces = pieces();
 
-    // Snipers are pieces that attack 's' when a piece and other pieces are removed
-    Bitboard snipers   = ((attacks_bb(ROOK, ksq) & (pieces(ROOK) | pieces(CANNON) | pieces(KING)))
-                          | (attacks_bb(KNIGHT, ksq) & pieces(KNIGHT)))
-                       & pieces(~c);
-    Bitboard occupancy = pieces() ^ (snipers & ~pieces(CANNON));
+    Bitboard blockers = 0;
+    Bitboard pinners  = 0;
 
-    while (snipers)
+    // Non-cannon snipers (rooks, enemy king, knights)
+    Bitboard nonCannonSnipers =
+      ((rookLines & pieces(ROOK, KING)) | (attacks_bb(KNIGHT, ksq) & pieces(KNIGHT))) & themBB;
+    const Bitboard occupancy = allPieces ^ nonCannonSnipers;
+
+    while (nonCannonSnipers)
     {
-        Square   sniperSq = pop_lsb(snipers);
-        bool     isCannon = type_of(piece_on(sniperSq)) == CANNON;
-        Bitboard b = between_bb(ksq, sniperSq) & (isCannon ? pieces() ^ sniperSq : occupancy);
+        const Square   sniperSq = pop_lsb(nonCannonSnipers);
+        const Bitboard b        = between_bb(ksq, sniperSq) & occupancy;
 
-        if (b && ((!isCannon && !more_than_one(b)) || (isCannon && popcount(b) == 2)))
+        if (b && !more_than_one(b))
         {
-            st->blockersForKing[c] |= b;
-            if (b & pieces(c))
-                st->pinners[~c] |= sniperSq;
+            blockers |= b;
+            if (b & usBB)
+                pinners |= sniperSq;
         }
     }
+
+    // Cannon snipers require two pieces strictly between ksq and sniperSq
+    Bitboard cannonSnipers = rookLines & pieces(CANNON) & themBB;
+    while (cannonSnipers)
+    {
+        const Square   sniperSq = pop_lsb(cannonSnipers);
+        const Bitboard b        = (between_bb(ksq, sniperSq) ^ sniperSq) & allPieces;
+
+        if (popcount(b) == 2)
+        {
+            blockers |= b;
+            if (b & usBB)
+                pinners |= sniperSq;
+        }
+    }
+
+    st->blockersForKing[c] = blockers;
+    st->pinners[~c]        = pinners;
 }
 
 
@@ -638,12 +661,11 @@ void Position::update_blockers() const {
 // Slider attacks use the occupied bitboard to indicate occupancy.
 Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
 
+    const auto [rookAtt, cannonAtt] = SliderMagics[s].attack_bb_both(s, occupied);
     return (attacks_bb(PAWN_TO, s, WHITE) & pieces(WHITE, PAWN))
          | (attacks_bb(PAWN_TO, s, BLACK) & pieces(BLACK, PAWN))
-         | (attacks_bb(KNIGHT_TO, s, occupied) & pieces(KNIGHT))
-         | (attacks_bb(ROOK, s, occupied) & pieces(ROOK))
-         | (attacks_bb(CANNON, s, occupied) & pieces(CANNON))
-         | (attacks_bb(BISHOP, s, occupied) & pieces(BISHOP))
+         | (attacks_bb(KNIGHT_TO, s, occupied) & pieces(KNIGHT)) | (rookAtt & pieces(ROOK))
+         | (cannonAtt & pieces(CANNON)) | (attacks_bb(BISHOP, s, occupied) & pieces(BISHOP))
          | (attacks_bb(ADVISOR, s) & pieces(ADVISOR)) | (attacks_bb(KING, s) & pieces(KING));
 }
 
@@ -653,10 +675,10 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
 // to indicate occupancy.
 Bitboard Position::checkers_to(Color c, Square s, Bitboard occupied) const {
 
+    const auto [rookAtt, cannonAtt] = SliderMagics[s].attack_bb_both(s, occupied);
     return ((attacks_bb(PAWN_TO, s, c) & pieces(PAWN))
-            | (attacks_bb(KNIGHT_TO, s, occupied) & pieces(KNIGHT))
-            | (attacks_bb(ROOK, s, occupied) & pieces(KING, ROOK))
-            | (attacks_bb(CANNON, s, occupied) & pieces(CANNON)))
+            | (attacks_bb(KNIGHT_TO, s, occupied) & pieces(KNIGHT)) | (rookAtt & pieces(KING, ROOK))
+            | (cannonAtt & pieces(CANNON)))
          & pieces(c);
 }
 
@@ -1224,7 +1246,7 @@ sf_always_inline void update_focus_threats(Piece                   pc,
 
     if constexpr (ExcludeAxis)
     {
-        const u64 axis = ~orthogonal_axis_mask(squares, excludeSq);
+        const u64 axis = orthogonal_axis_exclude(s, excludeSq);
         write_discoveries<PutPiece>(s, squares, pieces, pbit, occupied, first & axis, second & axis,
                                     is_cannon, dts);
     }
@@ -1261,7 +1283,7 @@ Bitboard Position::add_threats(Bitboard attackers, DirtyThreats& dts) const {
     #endif
 
 void update_piece_threats_on_move(
-  Position::BoardArray& board, Piece pc, Square from, Square to, DirtyThreats* const dts) {
+  std::array<Piece, 128>& board, Piece pc, Square from, Square to, DirtyThreats* const dts) {
     using namespace Geometry;
 
     const BoardBytes before = load_board(board);
@@ -1269,8 +1291,6 @@ void update_piece_threats_on_move(
     board[from] = NO_PIECE;
     board[to]   = pc;
 
-    // Permute both focus squares immediately while board registers are live (zero forwarding stall),
-    // then complete `from` before `to` to minimize live register pressure and avoid stack spills.
     const RayBytes src_squares = rayspace_permutation_for(from);
     const RayBytes dst_squares = rayspace_permutation_for(to);
     const RayBytes src_pieces  = permute_board(src_squares, before);
@@ -1280,7 +1300,7 @@ void update_piece_threats_on_move(
     update_focus_threats<true, true>(pc, to, dst_squares, dst_pieces, dts, from);
 }
 
-void update_piece_threats_on_capture(Position::BoardArray& board,
+void update_piece_threats_on_capture(std::array<Piece, 128>& board,
                                      Piece                 pc,
                                      Piece                 captured,
                                      Square                from,
@@ -1308,13 +1328,12 @@ void update_piece_threats_on_capture(Position::BoardArray& board,
     const u64      diag1_empty = (~occupied) & DIAG1_MASK;
     const u64      is_cannon   = test_pbit(pbit, PBIT_CANNON);
 
+    const u64 raw_incoming = incoming_threats_raw(to, pbit, first, second, diag1_empty, is_cannon);
     const u64 old_outgoing =
       outgoing_threats(captured, to, pieces, occupied, first, second, diag1_empty);
-    const u64 old_incoming =
-      incoming_threats(captured, to, pieces, pbit, first, second, diag1_empty, is_cannon);
+    const u64 old_incoming = raw_incoming & incoming_keep_mask(captured, pieces);
     const u64 new_outgoing = outgoing_threats(pc, to, pieces, occupied, first, second, diag1_empty);
-    const u64 new_incoming =
-      incoming_threats(pc, to, pieces, pbit, first, second, diag1_empty, is_cannon);
+    const u64 new_incoming = raw_incoming & incoming_keep_mask(pc, pieces);
 
     write_multiple_dirties<false, false>(squares, pieces, old_outgoing, captured, to, dts);
     write_multiple_dirties<false, true>(squares, pieces, old_incoming, captured, to, dts);
@@ -1342,8 +1361,7 @@ void Position::update_piece_threats(Piece                     pc,
                                     [[maybe_unused]] Bitboard line) const {
     Bitboard occupied = pieces();
 
-    const Bitboard rAttacks = attacks_bb(ROOK, s, occupied);
-    const Bitboard cAttacks = attacks_bb(CANNON, s, occupied);
+    const auto [rAttacks, cAttacks] = SliderMagics[s].attack_bb_both(s, occupied);
 
     // Outgoing threats
     Bitboard threatened;
@@ -1618,9 +1636,7 @@ bool Position::see_ge(Move m, int threshold) const {
     const u64      isCannon = mask_test_pbit(occ_orth, pbit, PBIT_CANNON);
     const u64      isKing   = mask_test_pbit(occ_orth, pbit, PBIT_KING);
 
-    const u64 nonCannonReachable =
-      first | DIAG1_MASK | (diag1_empty << 1) | (diag1_empty << 3) | rotl64(diag1_empty, 18);
-    u64 nonCannons = staticIn & nonCannonReachable;
+    u64 nonCannons = staticIn & non_cannon_reachable(first, diag1_empty);
     u64 cannons    = second & isCannon;
 
     // Flying general: if a king attacks `to` directly, include orthogonal king X-rays.
@@ -1690,17 +1706,10 @@ bool Position::see_ge(Move m, int threshold) const {
                 pinnerReady |= flag;
                 if (const Bitboard p = rawP & (pieces() ^ from ^ to))
                 {
-                    const RayBytes sq = rayspace_permutation_for(to);
-    #ifdef USE_AVX512ICL
-                    const u64 lt64 = _mm512_cmplt_epu8_mask(sq, _mm512_set1_epi8(64));
-                    const u64 proj = ray_bitboard_mask(sq, lt64, p) & initOccupied;
-                    rp             = int(_mm_popcnt_u64(proj)) == popcount(p) ? proj : ~0ULL;
-                    rb             = ray_bitboard_mask(sq, lt64, blockers_for_king(stm));
-    #else
-                    const u64 proj = ray_bitboard_mask(sq, p) & initOccupied;
-                    rp             = int(_mm_popcnt_u64(proj)) == popcount(p) ? proj : ~0ULL;
-                    rb             = ray_bitboard_mask(sq, blockers_for_king(stm));
-    #endif
+                    const RayBytes sq   = rayspace_permutation_for(to);
+                    const u64      proj = ray_bitboard_mask(sq, p) & initOccupied;
+                    rp                  = int(_mm_popcnt_u64(proj)) == popcount(p) ? proj : ~0ULL;
+                    rb                  = ray_bitboard_mask(sq, blockers_for_king(stm));
                 }
             }
 
@@ -1743,13 +1752,11 @@ bool Position::see_ge(Move m, int threshold) const {
     #endif
         occupied ^= pop_min_sq_bit(leastValuable, to);
 
-        // Unified 64-bit SWAR attacker refresh (no piece-type branching).
         const u64 oo = occupied & ORTH_MASK;
         const u64 f1 = find_first(oo);
         const u64 f2 = find_first(oo ^ f1);
         const u64 d1 = (~occupied) & DIAG1_MASK;
-        attackers    = (allNonCannon & (f1 | DIAG1_MASK | (d1 << 1) | (d1 << 3) | rotl64(d1, 18)))
-                     | (f2 & isCannon);
+        attackers    = (allNonCannon & non_cannon_reachable(f1, d1)) | (f2 & isCannon);
 
         stm = ~stm;
         attackers &= occupied;

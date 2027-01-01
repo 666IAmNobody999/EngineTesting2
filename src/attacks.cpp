@@ -134,10 +134,6 @@ std::array<SliderMagic, SQUARE_NB> init_slider_magics() {
     return magics;
 }
 
-Magic BishopMagics[SQUARE_NB];
-Magic KnightMagics[SQUARE_NB];
-Magic KnightToMagics[SQUARE_NB];
-
 std::array<MagicMask, 0x228> BishopTable;    // To store bishop attacks
 std::array<MagicMask, 0x380> KnightTable;    // To store knight attacks
 std::array<MagicMask, 0x3E0> KnightToTable;  // To store by knight attacks
@@ -146,6 +142,10 @@ template<PieceType pt>
 void init_magics(MagicMask table[], Magic magics[] IF_NOT_PEXT(, const Bitboard magicsInit[]));
 
 }
+
+Magic BishopMagics[SQUARE_NB];
+Magic KnightMagics[SQUARE_NB];
+Magic KnightToMagics[SQUARE_NB];
 
 extern const std::array<SliderMagic, SQUARE_NB> SliderMagics = init_slider_magics();
 
@@ -185,23 +185,6 @@ void init() {
                 LeaperPassBB[s1][s2] |=
                   attacks_bb(BISHOP, s1) & unconstrained_attacks_bb(ADVISOR, s2);
         }
-    }
-}
-
-const Magic& magic(Square s, PieceType pt) {
-
-    assert(is_ok(s));
-
-    switch (pt)
-    {
-    case BISHOP :
-        return BishopMagics[s];
-    case KNIGHT :
-        return KnightMagics[s];
-    case KNIGHT_TO :
-        return KnightToMagics[s];
-    default :
-        sf_unreachable();
     }
 }
 
@@ -249,7 +232,8 @@ void init_magics(MagicMask table[], Magic magics[] IF_NOT_PEXT(, const Bitboard 
             Bitboard attacks = lame_leaper_attack<pt>(s, b);
 
 #ifdef USE_PEXT
-            m.attacks[m.index(b)] = u32(pext(attacks, m.pseudoAttacks, 16));
+            assert(popcount(u64(m.pseudoAttacks)) <= 8);
+            m.attacks[m.index(b)] = u16(pext(attacks, m.pseudoAttacks, 8));
 #else
             m.attacks[m.index(b)] = attacks;
 #endif

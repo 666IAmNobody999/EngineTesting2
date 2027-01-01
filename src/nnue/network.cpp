@@ -104,6 +104,9 @@ void Network::load(const fs::path& rootDirectory, fs::path evalfilePath, EvalFil
         if (evalFile.current != evalfilePath)
             load_external(directory, evalfilePath, evalFile);
     }
+
+    if (!initialized)
+        evalFile.current.reset();
 }
 
 bool Network::save(const EvalFile& evalFile, const std::optional<fs::path>& filename) const {
@@ -350,10 +353,10 @@ bool Network::save(std::ostream& stream, const std::string& netDescription) cons
 
 
 std::optional<std::string> Network::load(std::istream& stream) {
-    initialize();
     std::string description;
+    initialized = read_parameters(stream, description);
 
-    return read_parameters(stream, description) ? std::make_optional(description) : std::nullopt;
+    return initialized ? std::make_optional(description) : std::nullopt;
 }
 
 
