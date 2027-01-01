@@ -158,7 +158,7 @@ struct SharedHistories;
 // its previous state when we retract a move. Whenever a move is made on the
 // board (by calling Position::do_move), a StateInfo object must be passed.
 
-struct StateInfo {
+struct alignas(64) StateInfo {
 
     // Copied when making a move
     Key   pawnKey;
@@ -211,6 +211,8 @@ struct StateInfo {
     u8         skyMaybeRun;
     u16        skyAltCheckers;  // actual checking piece IDs (fits in 2-byte tail padding)
 };
+
+static_assert(sizeof(StateInfo) % 64 == 0, "StateInfo must be 64-byte cache-line aligned");
 
 
 // A list to keep track of the position states along the setup moves (from the

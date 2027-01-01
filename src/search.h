@@ -611,9 +611,10 @@ class Worker {
     RelaxedAtomic<u64> nodes, bestMoveChanges;
     int                selDepth, nmpMinPly;
 
-    Position  rootPos;
-    StateInfo rootState;
-    RootMoves rootMoves;
+    Position            rootPos;
+    StateInfo           rootState;
+    alignas(64) StateInfo searchStates[MAX_PLY + 8];
+    RootMoves           rootMoves;
     Depth     rootDepth;
     int       sixtyTier    = 0;      // Avoid_Sixty_Move_Draw tier being searched
     bool      sixtyRestart = false;  // iterative_deepening() left to search the next tier

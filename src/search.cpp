@@ -2238,8 +2238,10 @@ Value Search::Worker::search(
     assert(0 < depth && depth < MAX_PLY);
     assert(!(PvNode && cutNode));
 
-    PVMoves   pv;
-    StateInfo st;
+    assert(ss->ply >= 0 && ss->ply < MAX_PLY + 8);
+
+    PVMoves    pv;
+    StateInfo& st = searchStates[ss->ply];
 
     Key   posKey;
     Move  move, excludedMove, bestMove;
@@ -3352,8 +3354,10 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     assert(alpha >= -VALUE_INFINITE && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
 
-    PVMoves   pv;
-    StateInfo st;
+    assert(ss->ply >= 0 && ss->ply < MAX_PLY + 8);
+
+    PVMoves    pv;
+    StateInfo& st = searchStates[ss->ply];
 
     Key   posKey;
     Move  move, bestMove;
