@@ -230,6 +230,14 @@ void Network::verify(const std::function<void(std::string_view)>& f,
 }
 
 
+usize Network::get_layout_hash() {
+    usize h = FeatureTransformer::get_layout_hash();
+    hash_combine(h, NetworkArchitecture::get_layout_hash());
+    hash_combine(h, sizeof(Network));
+    return h;
+}
+
+
 NnueEvalTrace Network::trace_evaluate(const Position&    pos,
                                       AccumulatorStack&  accumulatorStack,
                                       AccumulatorCaches& cache) const {

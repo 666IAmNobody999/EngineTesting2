@@ -393,13 +393,7 @@ std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* s
 }
 
 
-// Invalidates lazy extra bitboards and threats so they are computed on demand.
-void Position::set_extra_bitboards() const {
-    st->checkSquares[ROOK] = 0;
-    st->threatsComputed    = false;
-}
-
-void Position::compute_extra_bitboards() const {
+void Position::compute_check_info() const {
 
     update_blockers<WHITE>();
     update_blockers<BLACK>();
@@ -462,7 +456,7 @@ void Position::set_state() const {
     st->skyMaybeRun   = 0;
     sky_invalidate(st);
 
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     for (Bitboard b = pieces(); b;)
     {
@@ -706,6 +700,8 @@ bool Position::legal(Move m) const {
 
     Bitboard occupied = (pieces() ^ from) | to;
 
+    ensure_check_info();
+
     // If the moving piece is a king, check whether the destination square is
     // attacked by the opponent.
     bool ok = false;
@@ -717,7 +713,6 @@ bool Position::legal(Move m) const {
     // 3. Moving a pinned cannon and aligned with king but it's not a capture move.
     else if (!checkers())
     {
-        ensure_extra_bitboards();
         if (!st->needFullCheck
             && (!(blockers_for_king(us) & from)
                 || (((type_of(piece_on(from)) != CANNON) || !capture(m))
@@ -913,7 +908,7 @@ void Position::do_move(Move                      m,
         }
     }
     // Update the key with the final value
-    st->key = k;
+    st->key = dirties.key = k;
 
     // If the moving piece is a pawn, update pawn hash key.
     if (type_of(pc) == PAWN)
@@ -963,7 +958,7 @@ void Position::do_move(Move                      m,
     st->skyMaybeRun = 0;
 
     // Update king attacks used for fast check detection
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     assert(pos_is_ok());
 
@@ -1466,6 +1461,28 @@ void Position::update_piece_threats(Piece                     pc,
 
 #endif
 
+// Handles the rare cases of gives_check(): moving a blocker for the enemy king
+// (potential discovered check) or a cannon facing the enemy king (needs a screen).
+bool Position::gives_special_check(Move m) const {
+
+    const Square    from = m.from_sq();
+    const Square    to   = m.to_sq();
+    const PieceType pt   = type_of(moved_piece(m));
+    const Square    ksq  = king_square(~sideToMove);
+
+    // Direct check (a cannon aligned with the enemy king needs a screen via capture)
+    if (pt == CANNON && (check_squares(ROOK) & from) && aligned(from, to, ksq))
+    {
+        if (capture(m) && (ray_pass_bb(ksq, from) & to))
+            return true;
+    }
+    else if (check_squares(pt) & to)
+        return true;
+
+    // Discovered check
+    return (blockers_for_king(~sideToMove) & from) && (!aligned(from, to, ksq) || capture(m));
+}
+
 Key Position::prefetch_key(Move m) const {
     Square from     = m.from_sq();
     Square to       = m.to_sq();
@@ -1479,6 +1496,35 @@ Key Position::prefetch_key(Move m) const {
         return k;
 
     return adjust_key60<true>(k);
+}
+
+Key Position::key_after(Move m) const {
+    const Square from     = m.from_sq();
+    const Square to       = m.to_sq();
+    const Piece  pc       = piece_on(from);
+    const Piece  captured = piece_on(to);
+    Key          k = st->key ^ Zobrist::side ^ Zobrist::psq[captured][to] ^ Zobrist::psq[pc][to]
+                   ^ Zobrist::psq[pc][from];
+
+    const Key filterMask =
+      (filter[k] || ((k ^ st->key) & (BloomFilter::FILTER_SIZE - 1)) == 0) ? make_key(1000) : 0;
+
+    if (captured)
+        return k ^ filterMask;
+
+    int r60 = st->rule60;
+    if (r60 >= 13)
+    {
+        if ((st->check10[sideToMove] < 10 || !gives_check(m))
+            && (st->check10[~sideToMove] <= 10 || !st->checkersBB))
+            ++r60;
+
+        const int r = std::min(r60, RuleConfig::rule60KeyCap);
+        if (r >= 14)
+            k ^= make_key((r - 14) / 8);
+    }
+
+    return k ^ filterMask;
 }
 
 
@@ -1510,7 +1556,7 @@ void Position::do_null_move(StateInfo& newSt) {
 
     sideToMove = ~sideToMove;
 
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     assert(pos_is_ok());
 }
@@ -1550,7 +1596,7 @@ bool Position::see_ge(Move m, int threshold) const {
 
     assert(color_of(piece_on(from)) == sideToMove);
 
-    ensure_extra_bitboards();
+    ensure_check_info();
 
 #ifdef USE_AVX2
     using namespace Geometry;
@@ -1911,7 +1957,7 @@ SkyChaseMap Position::sky_chased(Color c) {
 
     SkyChaseMap chase;
 
-    ensure_extra_bitboards();
+    ensure_check_info();
 
     // Checkers bitboard for both sides, computed before the sideToMove swap so
     // that the semantics match chased(): checkUs is c's checker state, checkThem
@@ -2015,7 +2061,7 @@ ChaseMap Position::chased(Color c) {
 
     ChaseMap chase;
 
-    ensure_extra_bitboards();
+    ensure_check_info();
 
     // No early return on the root state (st->move == none): the standing attacks of
     // the root position are the "before" set of the first move of a cycle that
@@ -2277,7 +2323,7 @@ bool Position::has_hidden_root(Move captureMove) {
     StateInfo  rootSt = *origSt;
     st                = &rootSt;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
@@ -2403,7 +2449,7 @@ bool Position::chinese_is_protected(Move captureMove) {
     StateInfo  rootSt = *origSt;
     st                = &rootSt;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
@@ -2470,7 +2516,7 @@ bool Position::chinese_capture_is_suicide(Move captureMove) {
     StateInfo  rootSt = *origSt;
     st                = &rootSt;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
@@ -2512,7 +2558,7 @@ bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) 
     st                 = &rootSt;
     sideToMove         = opp;
     st->checkersBB     = checkers_to(c, king_square(opp));
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     // First verify opponent does not already have an unstoppable checking mate
     // with `from` present on its defensive post.
@@ -2529,7 +2575,7 @@ bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) 
         else
         {
             st->checkersBB = checkers_to(c, king_square(opp));
-            set_extra_bitboards();
+            clear_extra_bitboards();
             int nodesWithout = 128;
             isHold           = has_forced_mate_in(3, nodesWithout);
         }
@@ -2639,7 +2685,7 @@ u16 Position::chinese_check_skewer_victims(Color c) {
     st                  = &rootSt;
     sideToMove          = c;
     st->checkersBB      = checkers_to(~c, king_square(c));
-    set_extra_bitboards();
+    clear_extra_bitboards();
 
     int nodesLeft = 256;
     u16 victims   = chinese_check_skewer_dfs(c, 2, 0, nodesLeft);

@@ -198,7 +198,7 @@ Move* generate_all(const Position& pos, Move* moveList, Color us) {
                         : Type == CAPTURES ? pos.pieces(~us)
                                            : ~pos.pieces();  // QUIETS
 
-    pos.ensure_extra_bitboards();
+    pos.ensure_check_info();
     Bitboard constrained = pos.blockers_for_king(us);
     if constexpr (Type == EVASIONS)
     {
