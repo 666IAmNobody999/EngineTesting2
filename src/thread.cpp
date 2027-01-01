@@ -456,7 +456,7 @@ void ThreadPool::start_thinking(Position& pos, StateListPtr& states, Search::Lim
             th->worker->sixtyTier                           = 0;
             th->worker->sixtyRestart                        = false;
             th->worker->rootMoves                           = rootMoves;
-            th->worker->rootPos.set(pos, &th->worker->rootState);
+            th->worker->rootPos.set(pos.fen(), &th->worker->rootState);
             th->worker->rootState = setupStates->back();
         });
     }

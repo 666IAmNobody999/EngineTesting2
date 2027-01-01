@@ -784,9 +784,6 @@ void Position::do_move(Move                      m,
     assert(m.is_ok());
     assert(&newSt != st);
 
-    // Update the bloom filter
-    ++filter[st->key];
-
     Key k = st->key ^ Zobrist::side;
 
     // Copy some fields of the old state to our new StateInfo object except the
@@ -982,6 +979,25 @@ void Position::do_move(Move                      m,
     // Update king attacks used for fast check detection
     clear_extra_bitboards();
 
+    // Calculate the repetition info. It is the ply distance from the previous
+    // occurrence of the same position, negative in the 3-fold case, or zero
+    // if the position was not repeated.
+    st->repetition = 0;
+    const int end  = st->repWindow;
+    if (end >= 4)
+    {
+        const StateInfo* stp = st->previous->previous;
+        for (int i = 4; i <= end; i += 2)
+        {
+            stp = stp->previous->previous;
+            if (stp->key == st->key)
+            {
+                st->repetition = stp->repetition ? -i : i;
+                break;
+            }
+        }
+    }
+
     assert(pos_is_ok());
 
     assert(dp.pc != NO_PIECE);
@@ -1020,9 +1036,6 @@ void Position::undo_move(Move m) {
     // Finally point our state pointer back to the previous state
     st = st->previous;
     --gamePly;
-
-    // Update the bloom filter
-    --filter[st->key];
 
     assert(pos_is_ok());
 }
@@ -1524,11 +1537,23 @@ Key Position::key_after(Move m) const {
     Key          k = st->key ^ Zobrist::side ^ Zobrist::psq[captured][to] ^ Zobrist::psq[pc][to]
                    ^ Zobrist::psq[pc][from];
 
-    const Key filterMask =
-      (filter[k] || ((k ^ st->key) & (BloomFilter::FILTER_SIZE - 1)) == 0) ? make_key(1000) : 0;
-
     if (captured)
-        return k ^ filterMask;
+        return k;
+
+    Key foldMask = 0;
+    if (st->repWindow >= 3)
+    {
+        const StateInfo* stp = st->previous;
+        for (int i = 3; i <= st->repWindow; i += 2)
+        {
+            stp = stp->previous->previous;
+            if (stp->key == k)
+            {
+                foldMask = make_key(1000);
+                break;
+            }
+        }
+    }
 
     int r60 = st->rule60;
     if (r60 >= 13)
@@ -1542,7 +1567,7 @@ Key Position::key_after(Move m) const {
             k ^= make_key((r - 14) / 8);
     }
 
-    return k ^ filterMask;
+    return k ^ foldMask;
 }
 
 
@@ -1553,9 +1578,6 @@ void Position::do_null_move(StateInfo& newSt) {
     assert(!checkers());
     assert(&newSt != st);
 
-    // Update the bloom filter
-    ++filter[st->key];
-
     std::memcpy(&newSt, st, sizeof(StateInfo));
 
     newSt.previous = st;
@@ -1565,6 +1587,7 @@ void Position::do_null_move(StateInfo& newSt) {
 
     st->pliesFromNull = 0;
     st->repWindow     = 0;
+    st->repetition    = 0;
 
     st->capturedPiece = NO_PIECE;
     st->skyCapturedId = 0;
@@ -1587,9 +1610,6 @@ void Position::undo_null_move() {
 
     st         = st->previous;
     sideToMove = ~sideToMove;
-
-    // Update the bloom filter
-    --filter[st->key];
 }
 
 
@@ -2873,8 +2893,7 @@ bool Position::mate_threat_without(Square s, int maxDepth) const {
 int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
 
     Position scratch;
-    std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, filter));
-    std::memset((void*) &scratch.filter, 0, sizeof(scratch.filter));
+    std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
     std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
 
     int n = 0;
@@ -3223,7 +3242,7 @@ bool Position::sky_chase_verify(int run) {
 
     auto fill = [&](int plies) {
         Position scratch;
-        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, filter));
+        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
         std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
         scratch.set_sky_info(plies);
     };
@@ -3519,7 +3538,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
     if (!allCached)
     {
         Position scratch;
-        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, filter));
+        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
         std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
         scratch.set_sky_info(d);
     }
@@ -3624,7 +3643,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
         if (!cached)
         {
             Position scratch;
-            std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, filter));
+            std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
             std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
             scratch.set_sky_info(d + m);
         }
@@ -4147,7 +4166,7 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
     // Cached repetition window: plies since last capture or null move (5723786e).
     const int end = st->repWindow;
 
-    if (end >= 4 && filter[st->key] >= 1)
+    if (st->repetition)
     {
         int        cnt       = 0;
         StateInfo* stp       = st->previous->previous;
@@ -4183,7 +4202,7 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                         else
                         {
                             Position rollback;
-                            memcpy((void*) &rollback, (const void*) this, offsetof(Position, filter));
+                            memcpy((void*) &rollback, (const void*) this, offsetof(Position, idBoard));
                             memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
                             result = rollback.detect_chases(i, ply, tt);
                         }
@@ -4215,14 +4234,17 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                         return true;
 
                     // Preserve the current ComputerRule false-mate safeguard.
-                    if (filter[st->key] <= 1)
+                    if (st->repetition > 0)
                     {
                         if (st->rule60 < RuleConfig::rule60Limit
-                            && st->previous->key == stp->previous->key)
+                            && stp->previous && st->previous->key == stp->previous->key
+                            && !(st->previous->repetition
+                                 && std::abs(st->previous->repetition) < i)
+                            && stp->capturedPiece == NO_PIECE && stp->move == st->move)
                         {
                             StateInfo* prev = st->previous;
                             while ((prev = prev->previous) != stp)
-                                if (filter[prev->key] > 1)
+                                if (prev->repetition)
                                     break;
                             if (prev == stp)
                                 return true;

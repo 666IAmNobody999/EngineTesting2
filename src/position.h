@@ -183,6 +183,7 @@ struct alignas(64) StateInfo {
     Key        key;
     Bitboard   checkersBB;
     StateInfo* previous;
+    int        repetition;
     Bitboard   blockersForKing[COLOR_NB];
     Bitboard   pinners[COLOR_NB];
     Bitboard   checkSquares[PIECE_TYPE_NB];
@@ -258,7 +259,6 @@ class Position {
 
     // FEN string input/output
     std::optional<PositionSetError> set(const std::string& fenStr, StateInfo* si);
-    std::optional<PositionSetError> set(const Position& pos, StateInfo* si);
     std::string                     fen() const;
 
     // Position representation
@@ -421,9 +421,6 @@ class Position {
     int        gamePly;
     Color      sideToMove;
 
-    // Bloom filter for fast repetition filtering
-    BloomFilter filter;
-
     // Board for chasing detection
     u8 idBoard[SQUARE_NB];
 
@@ -571,7 +568,9 @@ inline Bitboard Position::check_squares(PieceType pt) const {
     return st->checkSquares[pt];
 }
 
-inline Key Position::key() const { return adjust_key60(st->key); }
+inline Key Position::key() const {
+    return adjust_key60(st->key) ^ (st->repetition ? make_key(1000) : 0);
+}
 
 template<bool AfterMove>
 inline Key Position::adjust_key60(Key k) const {
@@ -579,10 +578,9 @@ inline Key Position::adjust_key60(Key k) const {
     constexpr int R60KeyWidth = 8;   // 桶寬：每隔幾多 ply 換一個 key 鹽
 
     const int r = std::min(st->rule60, RuleConfig::rule60KeyCap);
-    return (r < (R60KeyStart - AfterMove)
-              ? k
-              : k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth))
-         ^ (filter[k] ? make_key(1000) : 0);
+    return r < (R60KeyStart - AfterMove)
+           ? k
+           : k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth);
 }
 
 inline Key Position::pawn_key() const { return st->pawnKey; }
@@ -734,16 +732,6 @@ inline void Position::do_move(Move m, StateInfo& newSt, const TranspositionTable
 }
 
 inline StateInfo* Position::state() const { return st; }
-
-inline std::optional<PositionSetError> Position::set(const Position& pos, StateInfo* si) {
-
-    auto err = set(pos.fen(), si);
-
-    // Special cares for bloom filter
-    std::memcpy(&filter, &pos.filter, sizeof(BloomFilter));
-
-    return err;
-}
 
 }  // namespace Stockfish
 

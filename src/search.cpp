@@ -3076,7 +3076,7 @@ moves_loop:  // When in check, search starts here
             // If expected reduction is high, we reduce search depth here
             value = apply_chase_penalty(-search<NonPV>(
               pos, ss + 1, -(cAlpha + 1), -cAlpha,
-              ccVsCKey ? newDepth : newDepth - (r > 3141) - (r > 4874 && newDepth > 2), !cutNode));
+              ccVsCKey ? newDepth : newDepth - (r > 4075) * (1 + (newDepth > 2)), !cutNode));
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
@@ -3818,9 +3818,7 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
     static constexpr std::array<ConthistBonus, 6> conthist_bonuses = {
       {{1, 538}, {2, 319}, {3, 146}, {4, 260}, {5, 64}, {6, 221}}};
 
-    // Multipliers for positive history consistency
-    constexpr int CMHCMultipliers[] = {98, 100, 101, 100, 116, 119, 129};
-    int           positiveCount     = 0;
+    int positiveCount = 0;
 
     for (const auto [i, weight] : conthist_bonuses)
     {
@@ -3834,7 +3832,8 @@ void update_continuation_histories(Stack* ss, Piece pc, Square to, int bonus) {
             if (historyEntry > 0)
                 positiveCount++;
 
-            int multiplier = CMHCMultipliers[positiveCount];
+            // Scale up the update for consistently positive history
+            const int multiplier = 98 + 4 * positiveCount;
             historyEntry << bonus * weight * multiplier / 65536 + 83 * (i < 2);
         }
     }
