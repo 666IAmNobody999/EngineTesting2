@@ -280,7 +280,7 @@ constexpr int   HumanMaxDrop      = 150;
 // tier is skipped once its best move is a forced loss or worse than
 // -SixtyMaxDeficitCp normalised centipawns; a single candidate is searched to at
 // least SixtyVerifyDepth before it is played.
-constexpr int   SixtyMaxDeficitCp = 200;
+constexpr int   SixtyMaxDeficitCp = 100;
 constexpr Depth SixtyVerifyDepth  = 8;
 
 // Draw play (Human-like, Human-like Bare King and Forced Draw): from game ply
