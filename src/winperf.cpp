@@ -1038,7 +1038,9 @@ constexpr const wchar_t* NonEngineSiblings[] = {
   L"conhost.exe",    L"openconsole.exe", L"cmd.exe",     L"powershell.exe", L"pwsh.exe",
   L"msedgewebview",  L"webview",         L"crashpad",    L"werfault.exe",   L"updater",
   L"autoupdate",     L"7z.exe",          L"curl.exe",    L"adb.exe",        L"scrcpy.exe",
-  L"ffmpeg.exe",     L"python.exe",      L"node.exe"};
+  L"ffmpeg.exe",     L"python.exe",      L"node.exe",    L"frpc.exe",       L"frps.exe",
+  L"fpc.exe",        L"ngrok.exe",       L"cloudflared.exe", L"natapp.exe", L"cpolar.exe",
+  L"npc.exe",        L"nps.exe"};
 
 bool non_engine_sibling_name(const std::wstring& exeLower) {
     for (const wchar_t* n : NonEngineSiblings)
