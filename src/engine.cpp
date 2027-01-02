@@ -844,26 +844,26 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
             return std::nullopt;
         }));
 
-    // Avoid_AdvDraw: when enabled (default false) and Draw Rule is None,
+    // Avoid_AdvDraw: when enabled (default true) and Draw Rule is None,
     // automatically switches to DrawAsOpponentWin once the engine is >= +100 cp
     // ahead (hysteresis: stays active until score drops <= 0 cp), with a safety
     // fallback back to DrawRule::NONE if the search drops below -100 cp or is
     // mated (never sacrificing material to avoid a forced draw). Permanently
     // disabled in ForcedDraw mode.
     options.add(  //
-      "Avoid_AdvDraw", Option(false, [this](const Option&) {
+      "Avoid_AdvDraw", Option(true, [this](const Option&) {
           advantageDrawActive = false;
           sync_draw_rule();
           return std::nullopt;
       }));
 
-    // Avoid_Repetition: when enabled (default false), in normal play a root move that
+    // Avoid_Repetition: when enabled (default true), in normal play a root move that
     // repeats a position with no check / evasion in the cycle (idle repetition)
     // is avoided while clearly better unless every other move is mated.
     // Always disabled in Forced Draw. Forbidden perpetual checks or chases of
     // the opponent are judged by the rules first and unaffected.
     options.add(  //
-      "Avoid_Repetition", Option(false));
+      "Avoid_Repetition", Option(true));
 
     // Avoid_Exchange: when enabled and at least +100 cp ahead, penalizes lines
     // where both sides trade major pieces (rooks, knights, cannons), steering

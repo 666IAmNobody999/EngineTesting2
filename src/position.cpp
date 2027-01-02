@@ -772,12 +772,82 @@ bool Position::legal(Move m) const {
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched. The TT entry is already prefetched by
 // Search::Worker::do_move() via prefetch_key(), so tt is no longer used here.
-void Position::do_move(Move                      m,
-                       StateInfo&                newSt,
-                       bool                      givesCheck,
-                       Dirties&                  dirties,
-                       [[maybe_unused]] const TranspositionTable* tt = nullptr,
-                       const SharedHistories*    history = nullptr) {
+void Position::init_id_board() {
+    std::memset(idBoard, 0, sizeof(idBoard));
+    u8 whiteId = 1, blackId = 1;
+    for (Square s = SQ_A0; s <= SQ_I9; ++s)
+        if (board[s] != NO_PIECE)
+            idBoard[s] = color_of(board[s]) == WHITE ? whiteId++ : blackId++;
+}
+
+[[gnu::noinline]] void Position::update_iron_pawn_mask(Square from, Square to, Key& k) {
+    if ((st->ironPawnMask & 0x01u) && (from == SQ_E3 || to == SQ_E3))
+    {
+        st->ironPawnMask &= ~0x01u;
+        k ^= Zobrist::ironPawn[WHITE];
+    }
+    if ((st->ironPawnMask & 0x02u) && (from == SQ_E6 || to == SQ_E6))
+    {
+        st->ironPawnMask &= ~0x02u;
+        k ^= Zobrist::ironPawn[BLACK];
+    }
+    if (st->ironPawnMask & 0x3Cu)
+    {
+        const bool   blkOwner = (st->ironPawnMask & 0x40u) != 0;
+        const Square origL    = blkOwner ? SQ_A9 : SQ_A0;
+        const Square origR    = blkOwner ? SQ_I9 : SQ_I0;
+        const Square outL     = blkOwner ? SQ_B9 : SQ_B0;
+        const Square outR     = blkOwner ? SQ_H9 : SQ_H0;
+
+        if (st->ironPawnMask & 0x04u)
+        {
+            if (from == origL || to == origL)
+            {
+                st->ironPawnMask &= ~0x04u;
+                k ^= Zobrist::ironRook[0];
+                if (from == origL && to == outL)
+                {
+                    st->ironPawnMask |= 0x10u;
+                    k ^= Zobrist::ironRook[2];
+                }
+            }
+        }
+        else if ((st->ironPawnMask & 0x10u) && (from == outL || to == outL))
+        {
+            st->ironPawnMask &= ~0x10u;
+            k ^= Zobrist::ironRook[2];
+        }
+
+        if (st->ironPawnMask & 0x08u)
+        {
+            if (from == origR || to == origR)
+            {
+                st->ironPawnMask &= ~0x08u;
+                k ^= Zobrist::ironRook[1];
+                if (from == origR && to == outR)
+                {
+                    st->ironPawnMask |= 0x20u;
+                    k ^= Zobrist::ironRook[3];
+                }
+            }
+        }
+        else if ((st->ironPawnMask & 0x20u) && (from == outR || to == outR))
+        {
+            st->ironPawnMask &= ~0x20u;
+            k ^= Zobrist::ironRook[3];
+        }
+
+        if (!(st->ironPawnMask & 0x3Cu))
+            st->ironPawnMask &= ~0x40u;
+    }
+}
+
+template<bool SkyState>
+void Position::do_move_impl(Move                   m,
+                            StateInfo&             newSt,
+                            bool                   givesCheck,
+                            Dirties&               dirties,
+                            const SharedHistories* history) {
 
     using namespace Eval::NNUE;
 
@@ -793,7 +863,8 @@ void Position::do_move(Move                      m,
     newSt.previous = st;
     st             = &newSt;
     st->move       = m;
-    sky_invalidate(st);
+    if constexpr (SkyState)
+        sky_invalidate(st);
 
     // Increment ply counters. Clamp to 10 checks for each side in rule 60
     // (20 for QiZheRule: the counters then start at -10, see RuleConfig::check_base()).
@@ -855,7 +926,10 @@ void Position::do_move(Move                      m,
         k ^= Zobrist::psq[captured][capsq];
 
         // Reset rule 60 counter and repetition window
-        st->check10[WHITE] = st->check10[BLACK] = RuleConfig::check_base();
+        if constexpr (SkyState)
+            st->check10[WHITE] = st->check10[BLACK] = RuleConfig::check_base();
+        else
+            st->check10[WHITE] = st->check10[BLACK] = 0;
         st->rule60 = st->repWindow = 0;
     }
     else
@@ -865,67 +939,8 @@ void Position::do_move(Move                      m,
     k ^= Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to];
     // IronPawn: update center-pawn and two-knight straight-rook ("出林车") protection masks.
     if (st->ironPawnMask) [[unlikely]]
-    {
-        if ((st->ironPawnMask & 0x01u) && (from == SQ_E3 || to == SQ_E3))
-        {
-            st->ironPawnMask &= ~0x01u;
-            k ^= Zobrist::ironPawn[WHITE];
-        }
-        if ((st->ironPawnMask & 0x02u) && (from == SQ_E6 || to == SQ_E6))
-        {
-            st->ironPawnMask &= ~0x02u;
-            k ^= Zobrist::ironPawn[BLACK];
-        }
-        if (st->ironPawnMask & 0x3Cu)
-        {
-            const bool   blkOwner = (st->ironPawnMask & 0x40u) != 0;
-            const Square origL    = blkOwner ? SQ_A9 : SQ_A0;
-            const Square origR    = blkOwner ? SQ_I9 : SQ_I0;
-            const Square outL     = blkOwner ? SQ_B9 : SQ_B0;
-            const Square outR     = blkOwner ? SQ_H9 : SQ_H0;
+        update_iron_pawn_mask(from, to, k);
 
-            if (st->ironPawnMask & 0x04u)
-            {
-                if (from == origL || to == origL)
-                {
-                    st->ironPawnMask &= ~0x04u;
-                    k ^= Zobrist::ironRook[0];
-                    if (from == origL && to == outL)
-                    {
-                        st->ironPawnMask |= 0x10u;
-                        k ^= Zobrist::ironRook[2];
-                    }
-                }
-            }
-            else if ((st->ironPawnMask & 0x10u) && (from == outL || to == outL))
-            {
-                st->ironPawnMask &= ~0x10u;
-                k ^= Zobrist::ironRook[2];
-            }
-
-            if (st->ironPawnMask & 0x08u)
-            {
-                if (from == origR || to == origR)
-                {
-                    st->ironPawnMask &= ~0x08u;
-                    k ^= Zobrist::ironRook[1];
-                    if (from == origR && to == outR)
-                    {
-                        st->ironPawnMask |= 0x20u;
-                        k ^= Zobrist::ironRook[3];
-                    }
-                }
-            }
-            else if ((st->ironPawnMask & 0x20u) && (from == outR || to == outR))
-            {
-                st->ironPawnMask &= ~0x20u;
-                k ^= Zobrist::ironRook[3];
-            }
-
-            if (!(st->ironPawnMask & 0x3Cu))
-                st->ironPawnMask &= ~0x40u;
-        }
-    }
     // Update the key with the final value
     st->key = dirties.key = k;
 
@@ -960,21 +975,27 @@ void Position::do_move(Move                      m,
     // Set capture piece
     st->capturedPiece = captured;
 
-    // Keep the persistent piece identities in step with the board
-    st->skyCapturedId = idBoard[to];
-    idBoard[to]       = idBoard[from];
-    idBoard[from]     = 0;
+    // Keep the persistent piece identities in step with the board (SkyRule / QiZheRule only)
+    if constexpr (SkyState)
+    {
+        st->skyCapturedId = idBoard[to];
+        idBoard[to]       = idBoard[from];
+        idBoard[from]     = 0;
+    }
 
     // Calculate checkers bitboard (if move gives check)
     st->checkersBB = givesCheck ? checkers_to(us, king_square(them)) : Bitboard(0);
     assert(givesCheck == bool(checkers_to(us, king_square(them))));
 
     // 天天象棋 / 棋者象棋 连续将军 counter of the mover (its own capture clears it).
-    const StateInfo* ownPrev = st->previous->previous;
-    st->skyCheckRun          = givesCheck && !captured
-                               ? u8(std::min(ownPrev ? ownPrev->skyCheckRun + 1 : 1, 255))
-                               : 0;
-    st->skyMaybeRun = 0;
+    if constexpr (SkyState)
+    {
+        const StateInfo* ownPrev = st->previous->previous;
+        st->skyCheckRun          = givesCheck && !captured
+                                   ? u8(std::min(ownPrev ? ownPrev->skyCheckRun + 1 : 1, 255))
+                                   : 0;
+        st->skyMaybeRun          = 0;
+    }
 
     // Update king attacks used for fast check detection
     clear_extra_bitboards();
@@ -1006,9 +1027,23 @@ void Position::do_move(Move                      m,
 }
 
 
+void Position::do_move(Move                                       m,
+                       StateInfo&                                 newSt,
+                       bool                                       givesCheck,
+                       Dirties&                                   dirties,
+                       [[maybe_unused]] const TranspositionTable* tt,
+                       const SharedHistories*                     history) {
+    if (RuleConfig::uses_sky_state())
+        do_move_impl<true>(m, newSt, givesCheck, dirties, history);
+    else
+        do_move_impl<false>(m, newSt, givesCheck, dirties, history);
+}
+
+
 // Unmakes a move. When it returns, the position should
 // be restored to exactly the same state as before the move was made.
-void Position::undo_move(Move m) {
+template<bool SkyState>
+void Position::undo_move_impl(Move m) {
 
     assert(m.is_ok());
 
@@ -1020,9 +1055,12 @@ void Position::undo_move(Move m) {
     assert(empty(from));
     assert(type_of(st->capturedPiece) != KING);
 
-    // Put back the persistent piece identities (0 when nothing was captured)
-    idBoard[from] = idBoard[to];
-    idBoard[to]   = st->skyCapturedId;
+    // Put back the persistent piece identities (SkyRule / QiZheRule only)
+    if constexpr (SkyState)
+    {
+        idBoard[from] = idBoard[to];
+        idBoard[to]   = st->skyCapturedId;
+    }
 
     move_piece(to, from);  // Put the piece back at the source square
 
@@ -1038,6 +1076,13 @@ void Position::undo_move(Move m) {
     --gamePly;
 
     assert(pos_is_ok());
+}
+
+void Position::undo_move(Move m) {
+    if (RuleConfig::uses_sky_state())
+        undo_move_impl<true>(m);
+    else
+        undo_move_impl<false>(m);
 }
 
 #ifdef USE_AVX2
@@ -1590,10 +1635,13 @@ void Position::do_null_move(StateInfo& newSt) {
     st->repetition    = 0;
 
     st->capturedPiece = NO_PIECE;
-    st->skyCapturedId = 0;
-    st->skyCheckRun   = 0;
-    st->skyMaybeRun   = 0;
-    sky_invalidate(st);
+    if (RuleConfig::uses_sky_state())
+    {
+        st->skyCapturedId = 0;
+        st->skyCheckRun   = 0;
+        st->skyMaybeRun   = 0;
+        sky_invalidate(st);
+    }
 
     sideToMove = ~sideToMove;
 
@@ -4203,7 +4251,7 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                         {
                             Position rollback;
                             memcpy((void*) &rollback, (const void*) this, offsetof(Position, idBoard));
-                            memcpy((void*) rollback.idBoard, (const void*) idBoard, sizeof(idBoard));
+                            rollback.init_id_board();
                             result = rollback.detect_chases(i, ply, tt);
                         }
                     }

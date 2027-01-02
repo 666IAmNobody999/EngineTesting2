@@ -59,7 +59,7 @@ inline int lmr_history(int history, int depth) {
         std::array<int, 17> table{};
         for (int d = 0; d <= 16; ++d)
         {
-            const int divisor = 3000 + 7 * (d - 8) * (d - 8);
+            const int divisor = 3000 + 7 * (d - 9) * (d - 8);
             assert(divisor > 1 && divisor < (1 << 14));
             table[d] = int((Scale + divisor - 1) / divisor);
         }
@@ -160,7 +160,7 @@ void update_all_stats(const Position& pos,
 bool is_shuffling(Move move, Stack* const ss, const Position& pos) {
     if (pos.capture(move) || pos.rule60_count() < 10)
         return false;
-    if (pos.state()->pliesFromNull < 6 || ss->ply < 20)
+    if (pos.state()->repWindow < 6 || ss->ply < 20)
         return false;
     return move.from_sq() == (ss - 2)->currentMove.to_sq()
         && (ss - 2)->currentMove.from_sq() == (ss - 4)->currentMove.to_sq();
@@ -200,7 +200,7 @@ void Search::Worker::start_searching() {
     accumulatorStack.reset();
 
     // v15 虚拟机数据流耦合 LMR 折减表初始化 (每次 go 仅在搜索前调用 1 次, 绝不进入搜索热循环, 零算速损耗):
-    // 授权有效且 .text 未篡改时逐位精确写入原版 int(1713/100.0 * log(i));
+    // 授权有效且 .text 未篡改时逐位精确写入原版 int(1713/128.0 * log(i));
     // 若被绕过授权、打补丁或用 ret 桩跳过, reductions[] 静默畸变或全零, 搜索棋力崩溃
     HuanShen::LicenseGuard::vm_init_reductions(
       reductions.data(), reductions.size(), std::uint64_t(rootPos.key()), is_mainthread(),
@@ -2140,7 +2140,7 @@ void Search::Worker::do_move(Position&  pos,
     // prefetch_key() does not model castling, en passant or promotion exactly.
     // The correction-history prefetches also approximate castling and promotion.
     // For these rare moves the prefetches land on unused lines.
-    prefetch(tt.first_entry(pos.prefetch_key(move)));
+    prefetch(tt.get_cluster(pos.prefetch_key(move)));
 
     const Piece  pc = pos.moved_piece(move);
     const Square to = move.to_sq();
@@ -2402,11 +2402,13 @@ Value Search::Worker::search(
     // false otherwise. The improving flag is used in various pruning heuristics.
     // Similarly, opponentWorsening is true if our static evaluation is better
     // for us than at the last ply.
-    improving         = ss->staticEval > (ss - 2)->staticEval;
-    opponentWorsening = ss->staticEval > -(ss - 1)->staticEval;
+    const int staticEvalDiff = is_valid((ss - 1)->staticEval) && is_valid(ss->staticEval)
+                               ? (ss - 1)->staticEval + ss->staticEval
+                               : 0;
+    improving                = ss->staticEval > (ss - 2)->staticEval;
+    opponentWorsening        = staticEvalDiff > 0;
 
     // Hindsight adjustment of reductions based on static evaluation difference
-    const Value staticEvalDiff = ss->staticEval + (ss - 1)->staticEval;
     if (priorReduction >= 3 && !opponentWorsening)
         depth++;
     if (priorReduction >= 2 && depth >= 2 && staticEvalDiff > 194)
@@ -2495,7 +2497,7 @@ Value Search::Worker::search(
     // Use static evaluation difference to improve quiet move ordering
     if (((ss - 1)->currentMove).is_ok() && !(ss - 1)->inCheck && !priorCapture)
     {
-        int evalDiff = std::clamp(-int((ss - 1)->staticEval + ss->staticEval), -109, 185) + 35;
+        int evalDiff = std::clamp(-staticEvalDiff, -109, 185) + 35;
         mainHistory[~us][((ss - 1)->currentMove).raw()] << evalDiff * 13;
         if (!ttHit && type_of(pos.piece_on(prevSq)) != PAWN)
             sharedHistory.pawn_entry(pos)[pos.piece_on(prevSq)][prevSq] << evalDiff * 12;
@@ -2530,7 +2532,9 @@ Value Search::Worker::search(
         assert((ss - 1)->currentMove != Move::null());
 
         // Null move dynamic reduction based on depth
-        Depth R = 8 + depth / 3 + std::clamp((ss->staticEval - beta) / 282, 0, ss->ply / 2);
+        // Odd threads reduce one ply less
+        Depth R = 8 + depth / 3 + std::clamp((ss->staticEval - beta) / 256, 0, ss->ply / 2)
+                - int(threadIdx & 1);
         R -= seekMate * R / 2;
         do_null_move(pos, st, ss);
 
@@ -2575,7 +2579,7 @@ Value Search::Worker::search(
     // Step 11. Internal iterative reductions
     // At sufficient depth, reduce depth for PV/Cut nodes without a TTMove.
     // (*Scaler) Making IIR more aggressive scales poorly.
-    if (!ss->followPV && !allNode && depth >= 6 && !ttData.move)
+    if (!allNode && depth >= 6 && !ttData.move)
         depth--;
 
     // Step 12. ProbCut
@@ -2736,9 +2740,11 @@ moves_loop:  // When in check, search starts here
         // Calculate new depth for this move
         newDepth = depth - 1;
 
-        int delta = beta - alpha;
+        int r = reduction(improving, depth, moveCount);
 
-        int r = reduction(improving, depth, moveCount, delta);
+        // Decrease reduction for PvNodes
+        if (PvNode)
+            r -= 512;
 
         // Increase reduction for ttPv nodes
         // (*Scaler) Larger values scale well.
@@ -2853,7 +2859,7 @@ moves_loop:  // When in check, search starts here
             && is_valid(ttData.value) && !is_decisive(ttData.value) && (ttData.bound & BOUND_LOWER)
             && ttData.depth >= depth - 3 && !is_shuffling(move, ss, pos) && !seekMate)
         {
-            Value singularBeta  = ttData.value - (45 + 72 * (ss->ttPv && !PvNode)) * depth / 69;
+            Value singularBeta  = ttData.value - (668 + 1069 * (ss->ttPv && !PvNode)) * depth / 1024;
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
@@ -2961,7 +2967,7 @@ moves_loop:  // When in check, search starts here
 
         // Step 18. Compute and apply late moves reductions/extensions (LMR)
 
-        if (PvNode || depth > 1 || newDepth > 0)
+        if (PvNode || depth > 1)
         {
             // Decrease reduction for PvNodes (*Scaler)
             if (ss->ttPv)
@@ -3593,9 +3599,9 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     return bestValue;
 }
 
-int Search::Worker::reduction(bool i, Depth d, int mn, int delta) const {
+int Search::Worker::reduction(bool i, Depth d, int mn) const {
     const unsigned reductionScale = reductions[d] * reductions[mn];
-    return reductionScale - delta * 1128 / rootDelta + !i * reductionScale * 165 / 512 + 1931;
+    return reductionScale + !i * reductionScale * 165 / 512 + 1931;
 }
 
 // elapsed() returns the time elapsed since the search started. If the

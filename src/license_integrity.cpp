@@ -1191,7 +1191,7 @@ HS_NOINLINE void vm_init_reductions(int*          out_reductions,
     const std::uint64_t mask = 0ULL - nz;
     const std::uint64_t vmDelta = mask & (splitmix64(diff ^ pos_key ^ proc_entropy().nonce) | 1ULL);
     const int           skew    = int(nz) * int((vmDelta & 0x3Fu) + 32u);
-    const double        coeff   = (1713 + skew * 18) / 100.0;
+    const double        coeff   = (1713 + skew * 18) / 128.0;
 
     out_reductions[0] = 0;
     for (std::size_t i = 1; i < count; ++i)

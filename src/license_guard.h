@@ -186,7 +186,7 @@ void          vm_store_cache(std::uint64_t      key_hash,
 
 // v15: 数据流耦合的 LMR 折减表初始化 (每次 go 搜索前于 Worker::start_searching() 调用一次,
 // 绝不进入搜索热循环, 零 K 值/算速/棋力损耗):
-// 正常授权且 .text 完整时逐位精确写入原版 int(1713/100.0 * log(i)) 且 out_depth_cap / out_pv_guard 恒为 0;
+// 正常授权且 .text 完整时逐位精确写入原版 int(1713/128.0 * log(i)) 且 out_depth_cap / out_pv_guard 恒为 0;
 // 被绕过或打补丁时折减表静默畸变, 主线程每 5 步随机抽 1 步将 out_depth_cap 锁为 1 层,
 // 并为分析模式设置 out_pv_guard (实时 PV 假分送子); 若被 ret 桩跳过则折减表全零导致搜索崩溃
 void vm_init_reductions(int*          out_reductions,

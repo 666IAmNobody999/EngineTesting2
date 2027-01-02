@@ -101,6 +101,10 @@ inline bool chinese_like() {
     return repetitionRule == RepetitionRule::CHINESE || repetitionRule == RepetitionRule::SKY;
 }
 
+inline bool uses_sky_state() {
+    return repetitionRule == RepetitionRule::SKY || repetitionRule == RepetitionRule::QIZHE;
+}
+
 }  // namespace RuleConfig
 
 
@@ -409,6 +413,12 @@ class Position {
     SkyChaseMap           sky_chased(Color c);
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
+    template<bool SkyState>
+    void do_move_impl(Move m, StateInfo& newSt, bool givesCheck, Dirties& dirties, const SharedHistories* history);
+    template<bool SkyState>
+    void undo_move_impl(Move m);
+    void update_iron_pawn_mask(Square from, Square to, Key& k);
+    void init_id_board();
 
     // Data members
     alignas(64) std::array<Piece, 128>  board;
