@@ -1223,10 +1223,9 @@ bool Search::Worker::iterative_deepening() {
             // draw (which may be ranked outside MultiPV when many moves are > 0 cp).
             for (usize i = 0; i < rootMoves.size(); ++i)
             {
-                const Move m = rootMoves[i].pv[0];
-                StateInfo  st;
+                const Move m      = rootMoves[i].pv[0];
                 Value      result = VALUE_NONE;
-                rootPos.do_move(m, st);
+                rootPos.do_move(m);
                 const bool isRepDraw = rootPos.rule_judge(result, 1, &tt) && result == VALUE_DRAW;
                 rootPos.undo_move(m);
                 if (isRepDraw)
@@ -1253,9 +1252,8 @@ bool Search::Worker::iterative_deepening() {
                 if (linePv.empty())
                     continue;
 
-                std::vector<StateInfo> states(linePv.size());
-                usize                  played = 0;
-                int                    repPly = 0;
+                usize played = 0;
+                int   repPly = 0;
 
                 for (; played < linePv.size(); ++played)
                 {
@@ -1263,7 +1261,7 @@ bool Search::Worker::iterative_deepening() {
                     if (!m.is_ok() || !MoveList<ALL>(rootPos).contains(m))
                         break;
 
-                    rootPos.do_move(m, states[played]);
+                    rootPos.do_move(m);
                     Value result = VALUE_NONE;
                     if (rootPos.rule_judge(result, int(played + 1), &tt) && result == VALUE_DRAW)
                     {
@@ -1347,9 +1345,8 @@ bool Search::Worker::iterative_deepening() {
                 int        w = rootPos.capture(m) ? Attack::DrawPlayCaptureWeight : 1;
 
                 // A move that repeats a position judged a draw by the active rules
-                StateInfo st;
                 Value     result = VALUE_NONE;
-                rootPos.do_move(m, st, &tt);
+                rootPos.do_move(m, &tt);
                 if (rootPos.rule_judge(result, 1, &tt) && result == VALUE_DRAW)
                     w = Attack::DrawPlayRepeatWeight;
                 rootPos.undo_move(m);
@@ -1669,8 +1666,7 @@ bool Search::Worker::iterative_deepening() {
         const bool hangs =
           bestCp > Attack::HumanMinAdvantage && hanging(rootPos, rootPos.side_to_move());
         auto still_hangs = [&](Move m) {
-            StateInfo st;
-            rootPos.do_move(m, st);
+            rootPos.do_move(m);
             const bool h = hanging(rootPos, ~rootPos.side_to_move());
             rootPos.undo_move(m);
             return h;
@@ -1975,8 +1971,7 @@ Move Search::Skill::pick_best(const Position& pos, const RootMoves& rootMoves, u
         const double rash     = behind ? T * human_param(elo, [](const HumanAnchor& a) { return a.rash; }) : 0;
         const double habit    = T * human_param(elo, [](const HumanAnchor& a) { return a.habit; });
         // Our previous move (habit: the same piece again, not straight back)
-        const StateInfo* prevSt = pos.state()->previous;
-        const Move       ourLast = prevSt ? prevSt->move : Move::none();
+        const Move ourLast = pos.hist_depth() >= 1 ? pos.state_at(1)->move : Move::none();
         const int    sight    = int(sightF + uniform());  // fractional part: sometimes one ply more
         const usize  n        = std::min(multiPV, rootMoves.size());
 
@@ -2022,11 +2017,10 @@ Move Search::Skill::pick_best(const Position& pos, const RootMoves& rootMoves, u
                 {
                     // A check by a cannon or a knight is as easy to overlook as
                     // one of their captures (e.g. the cannon behind the knight).
-                    StateInfo si, si1;
-                    Position  p;
-                    p.set(pos.fen(), &si);
-                    p.do_move(rm.pv[0], si1, nullptr);
-                    checks = p.gives_check(r);
+                    auto p = std::make_unique<Position>();
+                    p->set(pos.fen());
+                    p->do_move(rm.pv[0]);
+                    checks = p->gives_check(r);
                 }
                 if ((captures && !(pos.capture(rm.pv[0]) && rt == rm.pv[0].to_sq())) || checks)
                 {
@@ -2140,7 +2134,6 @@ Move Search::Skill::pick_best(const Position& pos, const RootMoves& rootMoves, u
 
 void Search::Worker::do_move(Position&  pos,
                              const Move move,
-                             StateInfo& st,
                              const bool givesCheck,
                              const bool capture,
                              Stack&     ss) {
@@ -2162,15 +2155,15 @@ void Search::Worker::do_move(Position&  pos,
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
-    pos.do_move(move, st, givesCheck, dirties, &tt, &sharedHistory);
+    pos.do_move(move, givesCheck, dirties, &tt, &sharedHistory);
 
     ss.currentMove                   = move;
     ss.continuationHistory           = &continuationHistory[ss.inCheck][capture][pc][to];
     ss.continuationCorrectionHistory = &continuationCorrectionHistory[pc][to];
 }
 
-void Search::Worker::do_null_move(Position& pos, StateInfo& st, Stack* const ss) {
-    pos.do_null_move(st);
+void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
+    pos.do_null_move();
     ss->currentMove                   = Move::null();
     ss->continuationHistory           = &continuationHistory[0][0][NO_PIECE][0];
     ss->continuationCorrectionHistory = &continuationCorrectionHistory[NO_PIECE][0];
@@ -2254,10 +2247,7 @@ Value Search::Worker::search(
     assert(0 < depth && depth < MAX_PLY);
     assert(!(PvNode && cutNode));
 
-    assert(ss->ply >= 0 && ss->ply < MAX_PLY + 8);
-
-    PVMoves    pv;
-    StateInfo& st = searchStates[ss->ply];
+    PVMoves pv;
 
     Key   posKey;
     Move  move, excludedMove, bestMove;
@@ -2506,7 +2496,7 @@ Value Search::Worker::search(
                         nextPosKey = pos.key_after(ttData.move);
                     else
                     {
-                        pos.do_move(ttData.move, st);
+                        pos.do_move(ttData.move);
                         nextPosKey = pos.key();
                         pos.undo_move(ttData.move);
                     }
@@ -2578,7 +2568,7 @@ Value Search::Worker::search(
         Depth R = 8 + depth / 3 + std::clamp((ss->staticEval - beta) / 256, 0, ss->ply / 2)
                 - int(threadIdx & 1);
         R -= seekMate * R / 2;
-        do_null_move(pos, st, ss);
+        do_null_move(pos, ss);
 
         Value nullValue = -search<NonPV, PureSearch>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
@@ -2646,7 +2636,7 @@ Value Search::Worker::search(
             capture = pos.capture(move);
             assert(capture);
 
-            do_move(pos, move, st, pos.gives_check(move), capture, *ss);
+            do_move(pos, move, pos.gives_check(move), capture, *ss);
             // Perform a preliminary qsearch to verify that the move holds
             value = -qsearch<NonPV, PureSearch>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
@@ -2979,7 +2969,7 @@ moves_loop:  // When in check, search starts here
         }
 
         // Step 17. Make the move
-        do_move(pos, move, st, givesCheck, capture, *ss);
+        do_move(pos, move, givesCheck, capture, *ss);
 
         // Avoid_Chasing: penalize non-capture moves by rootColor that newly attack
         // opponent major pieces (rook, knight, cannon). Shift child search window
@@ -3447,8 +3437,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
             return evaluate(p);
     };
 
-    PVMoves    pv;
-    StateInfo& st = searchStates[ss->ply];
+    PVMoves pv;
 
     Key   posKey;
     Move  move, bestMove;
@@ -3645,7 +3634,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         }
 
         // Step 7. Make and search the move
-        do_move(pos, move, st, givesCheck, capture, *ss);
+        do_move(pos, move, givesCheck, capture, *ss);
 
         value = -qsearch<nodeType, PureSearch>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
@@ -4063,10 +4052,10 @@ void SearchManager::maybe_start_check_mate_solver(Search::Worker& worker, Depth 
     if (pv.size() < 4)
         return;
 
-    const size_t           maxPly = std::min<size_t>(pv.size(), 18);
-    Position               tp;
-    std::vector<StateInfo> tsts(maxPly + 2);
-    tp.set(worker.rootPos.fen(), &tsts[0]);
+    const size_t maxPly = std::min<size_t>(pv.size(), 18);
+    auto         tpPtr  = std::make_unique<Position>();
+    Position&    tp     = *tpPtr;
+    tp.set(worker.rootPos.fen());
 
     struct RelayCand {
         Key               key;
@@ -4082,7 +4071,7 @@ void SearchManager::maybe_start_check_mate_solver(Search::Worker& worker, Depth 
         if (!m.is_ok() || !MoveList<ALL>(tp).contains(m))
             break;
         const bool wasCapture = tp.capture(m);
-        tp.do_move(m, tsts[i + 1]);
+        tp.do_move(m);
 
         const size_t ply = i + 1;
         if (ply >= 4 && (ply & 1U) == 0 && tp.rule60_count() < 120)
@@ -4128,9 +4117,9 @@ void SearchManager::store_check_mate_pv_to_tt(Search::Worker&          worker,
     if (pv.empty())
         return;
 
-    Position               tp;
-    std::vector<StateInfo> tsts(pv.size() + 2);
-    tp.set(fen, &tsts[0]);
+    auto      tpPtr = std::make_unique<Position>();
+    Position& tp    = *tpPtr;
+    tp.set(fen);
     for (size_t i = 0; i < pv.size(); ++i)
     {
         const int   remPlies     = int(pv.size() - i);
@@ -4141,7 +4130,7 @@ void SearchManager::store_check_mate_pv_to_tt(Search::Worker&          worker,
         (void) ttData;
         ttWriter.write(tp.key(), val, true, BOUND_EXACT, Depth(MAX_PLY - 1), pv[i], VALUE_NONE,
                        worker.tt.generation());
-        tp.do_move(pv[i], tsts[i + 1]);
+        tp.do_move(pv[i]);
     }
 }
 
@@ -4305,8 +4294,7 @@ bool is_rp_vs_nca_fortress_pv(Position&                pos,
     Color       rpSide  = rook_bottom_pawn_vs_nca_side(pos);
     int         hold    = 0;
 
-    std::vector<StateInfo> states(pvMoves.size());
-    std::vector<Move>      played;
+    std::vector<Move> played;
     played.reserve(pvMoves.size());
 
     for (usize k = 0; k < pvMoves.size(); ++k)
@@ -4315,7 +4303,7 @@ bool is_rp_vs_nca_fortress_pv(Position&                pos,
         if (!m.is_ok() || !MoveList<ALL>(pos).contains(m))
             break;
 
-        pos.do_move(m, states[k]);
+        pos.do_move(m);
         played.push_back(m);
 
         const Color cur = rook_bottom_pawn_vs_nca_side(pos);
@@ -4371,8 +4359,7 @@ Value adjust_trapped_fortress_pv(Position&                    pos,
     if (!favorsAttacker)
         return v;
 
-    std::vector<StateInfo> states(pvMoves.size());
-    std::vector<Move>      played;
+    std::vector<Move> played;
     played.reserve(pvMoves.size());
 
     int      prevPieces   = pos.count<ALL_PIECES>();
@@ -4387,7 +4374,7 @@ Value adjust_trapped_fortress_pv(Position&                    pos,
         if (!m.is_ok() || !MoveList<ALL>(pos).contains(m))
             break;
 
-        pos.do_move(m, states[k]);
+        pos.do_move(m);
         played.push_back(m);
 
         const int      curPieces = pos.count<ALL_PIECES>();
@@ -4575,8 +4562,7 @@ bool RootMove::extract_ponder_from_tt(const TranspositionTable& tt, Position& po
 
     assert(pv.size() == 1 && pv[0] != Move::none());
 
-    StateInfo st;
-    pos.do_move(pv[0], st, &tt);
+    pos.do_move(pv[0], &tt);
 
     Value _;
     if (!pos.rule_judge(_, 1, &tt))

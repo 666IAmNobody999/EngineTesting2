@@ -133,7 +133,6 @@ struct SolverContext {
     std::unordered_map<Key, Move> provenMoves;
     std::unordered_map<Key, Move> verifiedProofMoves;
     Key                          pathKeys[MAX_VERIFY_PLY + 8]{};
-    StateInfo                    sts[MAX_VERIFY_PLY + 8]{};
     std::vector<Move>            allowedRootMoves;
     const std::atomic<bool>*     localStop    = nullptr;
     const std::atomic<bool>*     externalStop = nullptr;
@@ -226,7 +225,7 @@ struct SolverContext {
         if (aborted || ply >= MAX_SOLVER_PLY)
             return false;
 
-        Key k         = sts[ply].key;
+        Key k         = pos.key();
         pathKeys[ply] = k;
 
         Move ttMove = Move::none();
@@ -280,8 +279,8 @@ struct SolverContext {
 
             for (int i = 0; i < mcnt; ++i)
             {
-                pos.do_move(moves[i], sts[ply + 1]);
-                bool mated = !in_path(sts[ply + 1].key, ply + 1)
+                pos.do_move(moves[i]);
+                bool mated = !in_path(pos.key(), ply + 1)
                           && can_mate(pos, true, ply + 1, remPly - 1);
                 pos.undo_move(moves[i]);
                 if (aborted)
@@ -323,7 +322,7 @@ struct SolverContext {
             {
                 for (int i = 0; i < mcnt; ++i)
                 {
-                    pos.do_move(moves[i], sts[ply + 1]);
+                    pos.do_move(moves[i]);
                     bool isMate = (MoveList<ALL>(pos).size() == 0);
                     pos.undo_move(moves[i]);
                     if (isMate)
@@ -348,8 +347,8 @@ struct SolverContext {
 
             for (int i = 0; i < mcnt; ++i)
             {
-                pos.do_move(moves[i], sts[ply + 1]);
-                bool mated = !in_path(sts[ply + 1].key, ply + 1)
+                pos.do_move(moves[i]);
+                bool mated = !in_path(pos.key(), ply + 1)
                           && can_mate(pos, false, ply + 1, remPly - 1);
                 pos.undo_move(moves[i]);
                 if (aborted)
@@ -373,7 +372,7 @@ struct SolverContext {
         if (ply > MAX_VERIFY_PLY)
             return false;
 
-        Key k         = sts[ply].key;
+        Key k         = pos.key();
         pathKeys[ply] = k;
 
         if (auto mit = verifyMemo.find(k); mit != verifyMemo.end())
@@ -398,8 +397,8 @@ struct SolverContext {
             std::vector<Move> bestSub;
             for (const auto& m : ml)
             {
-                pos.do_move(m, sts[ply + 1]);
-                if (in_path(sts[ply + 1].key, ply + 1))
+                pos.do_move(m);
+                if (in_path(pos.key(), ply + 1))
                 {
                     pos.undo_move(m);
                     return false;
@@ -452,8 +451,8 @@ struct SolverContext {
             if (!legalCheck)
                 return false;
 
-            pos.do_move(m, sts[ply + 1]);
-            if (in_path(sts[ply + 1].key, ply + 1))
+            pos.do_move(m);
+            if (in_path(pos.key(), ply + 1))
             {
                 pos.undo_move(m);
                 return false;
@@ -480,18 +479,18 @@ bool verify_linear_pv(const std::string&       fen,
     if (pv.empty() || ((pv.size() & 1U) != (attackerToMove ? 1U : 0U)))
         return false;
 
-    Position               vp;
-    std::vector<StateInfo> vsts(pv.size() + 2);
-    std::vector<Key>       vkeys(pv.size() + 2);
-    vp.set(fen, &vsts[0]);
-    vkeys[0] = vsts[0].key;
+    auto             vpPtr = std::make_unique<Position>();
+    Position&        vp    = *vpPtr;
+    std::vector<Key> vkeys(pv.size() + 2);
+    vp.set(fen);
+    vkeys[0] = vp.key();
 
     for (size_t i = 0; i < pv.size(); ++i)
     {
         if (vp.rule60_count() >= 120)
             return false;
-        vp.do_move(pv[i], vsts[i + 1]);
-        vkeys[i + 1] = vsts[i + 1].key;
+        vp.do_move(pv[i]);
+        vkeys[i + 1] = vp.key();
         for (size_t j = (i + 1) & 1U; j < i + 1; j += 2)
             if (vkeys[j] == vkeys[i + 1])
                 return false;
@@ -504,7 +503,6 @@ struct CachedProofVerifier {
     const std::unordered_map<Key, Move>&       provenMoves;
     const std::vector<Move>&                   allowedRootMoves;
     Key                                        pathKeys[MAX_VERIFY_PLY + 8]{};
-    StateInfo                                  sts[MAX_VERIFY_PLY + 8]{};
     std::unordered_map<Key, std::vector<Move>> verifyMemo;
 
     CachedProofVerifier(const std::unordered_map<Key, Move>& pm,
@@ -523,7 +521,7 @@ struct CachedProofVerifier {
         if (ply > MAX_VERIFY_PLY)
             return false;
 
-        Key k         = sts[ply].key;
+        Key k         = pos.key();
         pathKeys[ply] = k;
 
         if (auto mit = verifyMemo.find(k); mit != verifyMemo.end())
@@ -548,8 +546,8 @@ struct CachedProofVerifier {
             std::vector<Move> bestSub;
             for (const auto& m : ml)
             {
-                pos.do_move(m, sts[ply + 1]);
-                if (in_path(sts[ply + 1].key, ply + 1))
+                pos.do_move(m);
+                if (in_path(pos.key(), ply + 1))
                 {
                     pos.undo_move(m);
                     return false;
@@ -602,8 +600,8 @@ struct CachedProofVerifier {
             if (!legalCheck)
                 return false;
 
-            pos.do_move(m, sts[ply + 1]);
-            if (in_path(sts[ply + 1].key, ply + 1))
+            pos.do_move(m);
+            if (in_path(pos.key(), ply + 1))
             {
                 pos.undo_move(m);
                 return false;
@@ -632,9 +630,9 @@ bool CheckMateSolver::matches_position(const Position&          rootPos,
     if (allowedRootMoves.empty() || rootPos.rule60_count() >= 120)
         return false;
 
-    Position  pos;
-    StateInfo st0, st1;
-    pos.set(rootPos.fen(), &st0);
+    auto      posPtr = std::make_unique<Position>();
+    Position& pos    = *posPtr;
+    pos.set(rootPos.fen());
 
     int  checkCount      = 0;
     bool hasForcingCheck = false;
@@ -649,7 +647,7 @@ bool CheckMateSolver::matches_position(const Position&          rootPos,
 
         if (!hasForcingCheck)
         {
-            pos.do_move(m, st1);
+            pos.do_move(m);
             if (MoveList<ALL>(pos).size() <= 2)
                 hasForcingCheck = true;
             pos.undo_move(m);
@@ -725,9 +723,8 @@ bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
 
     const std::string fen = rootPos.fen();
     auto              pos = std::make_unique<Position>();
-    StateInfo         st0;
-    pos->set(fen, &st0);
-    const Key rootRawKey = st0.key;
+    pos->set(fen);
+    const Key rootRawKey = pos->key();
 
     bool                          isAttacker = false;
     std::unordered_map<Key, Move> proofCopy;
@@ -743,12 +740,11 @@ bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
             MoveList<ALL> ml(*pos);
             if (ml.size() == 0)
                 return false;
-            bool      allInProof = true;
-            StateInfo st1;
+            bool allInProof = true;
             for (const auto& m : ml)
             {
-                pos->do_move(m, st1);
-                bool hit = cachedProof.find(st1.key) != cachedProof.end();
+                pos->do_move(m);
+                bool hit = cachedProof.find(pos->key()) != cachedProof.end();
                 pos->undo_move(m);
                 if (!hit)
                 {
@@ -768,7 +764,7 @@ bool CheckMateSolver::try_cached_proof(const Position&          rootPos,
     }
 
     auto verifier = std::make_unique<CachedProofVerifier>(proofCopy, allowedRootMoves);
-    pos->set(fen, &verifier->sts[0]);
+    pos->set(fen);
 
     std::vector<Move> pv;
     if (!verifier->verify(*pos, isAttacker, 0, pv) || !verify_linear_pv(fen, pv, isAttacker))
@@ -802,8 +798,9 @@ void CheckMateSolver::run(std::string fen, std::vector<Move> allowedRootMoves, b
     const int      maxEv  = isRelay ? RELAY_MAX_EVASIONS : ROOT_MAX_EVASIONS;
     auto           ctx    = std::make_unique<SolverContext>(
       std::move(allowedRootMoves), &localStop, externalStop, budget, maxEv);
-    Position pos;
-    pos.set(fen, &ctx->sts[0]);
+    auto      posPtr = std::make_unique<Position>();
+    Position& pos    = *posPtr;
+    pos.set(fen);
 
     for (int d = 3; d <= MAX_SOLVER_PLY; d += 2)
     {

@@ -309,8 +309,7 @@ std::vector<std::string> collect_rule_bans(Position&                       pos,
     {
         for (const auto& m : MoveList<ALL>(pos))
         {
-            StateInfo st;
-            pos.do_move(m, st);
+            pos.do_move(m);
             Value      rv   = VALUE_NONE;
             const bool foul = pos.rule_judge(rv, 1) && rv > VALUE_ZERO;
             pos.undo_move(m);

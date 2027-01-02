@@ -97,14 +97,11 @@ void refresh_rule60(int rootRule60) {
 
 namespace {
 
-// StateInfo::skyChasers doubles as the "SkyRule info computed" marker. Kings and
+// SkyStateInfo::skyChasers doubles as the "SkyRule info computed" marker. Kings and
 // pawns never chase, so a real chaser mask can never have all 16 bits set.
 constexpr u16 SKY_UNCOMPUTED = 0xFFFF;
 
-// Sky info is written into StateInfo objects that may be shared by several search
-// threads (the game history before the root). Every thread computes identical
-// values, so the only requirement is that the marker becomes visible last.
-inline bool sky_cached(const StateInfo* s) {
+inline bool sky_cached(const SkyStateInfo* s) {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(&s->skyChasers, __ATOMIC_ACQUIRE) != SKY_UNCOMPUTED;
 #else
@@ -112,7 +109,7 @@ inline bool sky_cached(const StateInfo* s) {
 #endif
 }
 
-inline void sky_publish(StateInfo* s, u16 victims, u16 checkers, u16 chasers,
+inline void sky_publish(SkyStateInfo* s, u16 victims, u16 checkers, u16 chasers,
                         u16 altCheckers = 0) {
     s->skyVictims     = victims;
     s->skyCheckers    = checkers;
@@ -142,7 +139,7 @@ inline Square sky_check_owner(Square checker, Square king, Square to, Bitboard a
     return screen ? to : checker;
 }
 
-inline void sky_invalidate(StateInfo* s) {
+inline void sky_invalidate(SkyStateInfo* s) {
     s->skyVictims     = 0;
     s->skyCheckers    = 0;
     s->skyAltCheckers = 0;
@@ -215,7 +212,7 @@ void Position::init() {
 // Initializes the position object with the given FEN string.
 // The FEN string is strictly validated; if it is invalid or inconsistent,
 // a PositionSetError describing the problem is returned, otherwise std::nullopt.
-std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* si) {
+std::optional<PositionSetError> Position::set(const string& fenStr) {
     /*
    A FEN string defines a particular position using only the ASCII character set.
 
@@ -243,9 +240,12 @@ std::optional<PositionSetError> Position::set(const string& fenStr, StateInfo* s
     unsigned char      token;
     std::istringstream ss(fenStr);
 
-    std::memset(reinterpret_cast<char*>(this), 0, sizeof(Position));
-    std::memset(si, 0, sizeof(StateInfo));
-    st = si;
+    std::memset(reinterpret_cast<char*>(this), 0, offsetof(Position, stateInfos));
+    std::memset(&stateInfos[0], 0, sizeof(StateInfo));
+    std::memset(&skyStates[0], 0, sizeof(SkyStateInfo));
+    stateIdx  = 0;
+    histDepth = 0;
+    st        = &stateInfos[0];
     st->check10[WHITE] = st->check10[BLACK] = RuleConfig::check_base();
 
     midEncoding[WHITE] = midEncoding[BLACK] = Eval::NNUE::Features::K6H4::BalanceEncoding;
@@ -424,6 +424,19 @@ void Position::compute_check_info() const {
 }
 
 
+void Position::copy_state_infos(const Position& other) {
+    std::memcpy(stateInfos, other.stateInfos, sizeof(stateInfos));
+    stateIdx  = other.stateIdx;
+    histDepth = other.histDepth;
+    st        = &stateInfos[stateIdx];
+    if (RuleConfig::uses_sky_state())
+    {
+        std::memcpy(skyStates, other.skyStates, sizeof(skyStates));
+        std::memcpy(idBoard, other.idBoard, sizeof(idBoard));
+    }
+}
+
+
 // Computes the threat cache only when move generation or scoring needs it.
 // Squares threatened by ~sideToMove, including x-ray attacks through our king
 // (this only matters when sideToMove is in check).
@@ -437,7 +450,6 @@ void Position::set_threats() const {
     st->threats[ALL_PIECES] |= st->threats[CANNON]  = xattacks_by(CANNON, ~sideToMove, occ);
     st->threats[ALL_PIECES] |= st->threats[ROOK]    = xattacks_by(ROOK, ~sideToMove, occ);
     st->threats[ALL_PIECES] |= st->threats[KING]    = xattacks_by(KING, ~sideToMove, occ);
-    st->threatsComputed                             = true;
 }
 
 
@@ -453,10 +465,11 @@ void Position::set_state() const {
     st->majorMaterial[WHITE] = st->majorMaterial[BLACK] = VALUE_ZERO;
     st->checkersBB = checkers_to(~sideToMove, king_square(sideToMove));
     st->move       = Move::none();
-    st->skyCapturedId = 0;
-    st->skyCheckRun   = 0;
-    st->skyMaybeRun   = 0;
-    sky_invalidate(st);
+    SkyStateInfo* sky = const_cast<SkyStateInfo*>(&skyStates[stateIdx]);
+    sky->skyCapturedId = 0;
+    sky->skyCheckRun   = 0;
+    sky->skyMaybeRun   = 0;
+    sky_invalidate(sky);
 
     clear_extra_bitboards();
 
@@ -844,7 +857,6 @@ void Position::init_id_board() {
 
 template<bool SkyState>
 void Position::do_move_impl(Move                   m,
-                            StateInfo&             newSt,
                             bool                   givesCheck,
                             Dirties&               dirties,
                             const SharedHistories* history) {
@@ -852,19 +864,20 @@ void Position::do_move_impl(Move                   m,
     using namespace Eval::NNUE;
 
     assert(m.is_ok());
-    assert(&newSt != st);
 
     Key k = st->key ^ Zobrist::side;
 
     // Copy some fields of the old state to our new StateInfo object except the
     // ones which are going to be recalculated from scratch anyway and then switch
     // our state pointer to point to the new (ready to be updated) state.
-    std::memcpy(&newSt, st, offsetof(StateInfo, key));
-    newSt.previous = st;
-    st             = &newSt;
-    st->move       = m;
+    StateInfo* previousSt = st;
+    stateIdx              = (stateIdx + 1) & (MAX_HIST - 1);
+    st                    = &stateInfos[stateIdx];
+    ++histDepth;
+    std::memcpy(st, previousSt, offsetof(StateInfo, key));
+    st->move = m;
     if constexpr (SkyState)
-        sky_invalidate(st);
+        sky_invalidate(&skyStates[stateIdx]);
 
     // Increment ply counters. Clamp to 10 checks for each side in rule 60
     // (20 for QiZheRule: the counters then start at -10, see RuleConfig::check_base()).
@@ -872,13 +885,13 @@ void Position::do_move_impl(Move                   m,
     ++gamePly;
     if (!givesCheck || ++st->check10[sideToMove] <= 10)
     {
-        if (st->check10[~sideToMove] > 10 && st->previous->checkersBB)
+        if (st->check10[~sideToMove] > 10 && previousSt->checkersBB)
             ++st->check10[~sideToMove];
         else
             ++st->rule60;
     }
     ++st->pliesFromNull;
-    ++st->repWindow;
+    st->repWindow = u16(std::min<int>(st->repWindow + 1, MAX_HIST - MAX_PLY - 10 - 1));
 
     auto& dts = dirties.dirtyThreats;
     auto& dp  = dirties.dirtyPiece;
@@ -978,9 +991,9 @@ void Position::do_move_impl(Move                   m,
     // Keep the persistent piece identities in step with the board (SkyRule / QiZheRule only)
     if constexpr (SkyState)
     {
-        st->skyCapturedId = idBoard[to];
-        idBoard[to]       = idBoard[from];
-        idBoard[from]     = 0;
+        skyStates[stateIdx].skyCapturedId = idBoard[to];
+        idBoard[to]                       = idBoard[from];
+        idBoard[from]                     = 0;
     }
 
     // Calculate checkers bitboard (if move gives check)
@@ -990,11 +1003,12 @@ void Position::do_move_impl(Move                   m,
     // 天天象棋 / 棋者象棋 连续将军 counter of the mover (its own capture clears it).
     if constexpr (SkyState)
     {
-        const StateInfo* ownPrev = st->previous->previous;
-        st->skyCheckRun          = givesCheck && !captured
-                                   ? u8(std::min(ownPrev ? ownPrev->skyCheckRun + 1 : 1, 255))
-                                   : 0;
-        st->skyMaybeRun          = 0;
+        SkyStateInfo&       sky     = skyStates[stateIdx];
+        const SkyStateInfo* ownPrev = histDepth >= 2 ? sky_state_at(2) : nullptr;
+        sky.skyCheckRun             = givesCheck && !captured
+                                      ? u8(std::min(ownPrev ? ownPrev->skyCheckRun + 1 : 1, 255))
+                                      : 0;
+        sky.skyMaybeRun             = 0;
     }
 
     // Update king attacks used for fast check detection
@@ -1005,17 +1019,13 @@ void Position::do_move_impl(Move                   m,
     // if the position was not repeated.
     st->repetition = 0;
     const int end  = st->repWindow;
-    if (end >= 4)
+    for (int i = 4; i <= end; i += 2)
     {
-        const StateInfo* stp = st->previous->previous;
-        for (int i = 4; i <= end; i += 2)
+        const StateInfo* stp = &stateInfos[(stateIdx - i) & (MAX_HIST - 1)];
+        if (stp->key == st->key)
         {
-            stp = stp->previous->previous;
-            if (stp->key == st->key)
-            {
-                st->repetition = stp->repetition ? -i : i;
-                break;
-            }
+            st->repetition = stp->repetition ? -i : i;
+            break;
         }
     }
 
@@ -1028,15 +1038,14 @@ void Position::do_move_impl(Move                   m,
 
 
 void Position::do_move(Move                                       m,
-                       StateInfo&                                 newSt,
                        bool                                       givesCheck,
                        Dirties&                                   dirties,
                        [[maybe_unused]] const TranspositionTable* tt,
                        const SharedHistories*                     history) {
     if (RuleConfig::uses_sky_state())
-        do_move_impl<true>(m, newSt, givesCheck, dirties, history);
+        do_move_impl<true>(m, givesCheck, dirties, history);
     else
-        do_move_impl<false>(m, newSt, givesCheck, dirties, history);
+        do_move_impl<false>(m, givesCheck, dirties, history);
 }
 
 
@@ -1059,7 +1068,7 @@ void Position::undo_move_impl(Move m) {
     if constexpr (SkyState)
     {
         idBoard[from] = idBoard[to];
-        idBoard[to]   = st->skyCapturedId;
+        idBoard[to]   = skyStates[stateIdx].skyCapturedId;
     }
 
     move_piece(to, from);  // Put the piece back at the source square
@@ -1072,7 +1081,9 @@ void Position::undo_move_impl(Move m) {
     }
 
     // Finally point our state pointer back to the previous state
-    st = st->previous;
+    stateIdx = (stateIdx - 1) & (MAX_HIST - 1);
+    st       = &stateInfos[stateIdx];
+    --histDepth;
     --gamePly;
 
     assert(pos_is_ok());
@@ -1586,17 +1597,13 @@ Key Position::key_after(Move m) const {
         return k;
 
     Key foldMask = 0;
-    if (st->repWindow >= 3)
+    for (int i = 3; i <= st->repWindow; i += 2)
     {
-        const StateInfo* stp = st->previous;
-        for (int i = 3; i <= st->repWindow; i += 2)
+        const StateInfo* stp = &stateInfos[(stateIdx - i) & (MAX_HIST - 1)];
+        if (stp->key == k)
         {
-            stp = stp->previous->previous;
-            if (stp->key == k)
-            {
-                foldMask = make_key(1000);
-                break;
-            }
+            foldMask = make_key(1000);
+            break;
         }
     }
 
@@ -1618,15 +1625,18 @@ Key Position::key_after(Move m) const {
 
 // Used to do a "null move": it flips
 // the side to move without executing any move on the board.
-void Position::do_null_move(StateInfo& newSt) {
+void Position::do_null_move() {
 
     assert(!checkers());
-    assert(&newSt != st);
 
-    std::memcpy(&newSt, st, sizeof(StateInfo));
+    StateInfo* previousSt = st;
+    stateIdx              = (stateIdx + 1) & (MAX_HIST - 1);
+    st                    = &stateInfos[stateIdx];
+    ++histDepth;
 
-    newSt.previous = st;
-    st             = &newSt;
+    // Remaining fields are recomputed, invalidated or overwritten below.
+    std::memcpy(st, previousSt, offsetof(StateInfo, move));
+    st->move = Move::none();
 
     st->key ^= Zobrist::side;
 
@@ -1637,10 +1647,11 @@ void Position::do_null_move(StateInfo& newSt) {
     st->capturedPiece = NO_PIECE;
     if (RuleConfig::uses_sky_state())
     {
-        st->skyCapturedId = 0;
-        st->skyCheckRun   = 0;
-        st->skyMaybeRun   = 0;
-        sky_invalidate(st);
+        SkyStateInfo& sky = skyStates[stateIdx];
+        sky.skyCapturedId = 0;
+        sky.skyCheckRun   = 0;
+        sky.skyMaybeRun   = 0;
+        sky_invalidate(&sky);
     }
 
     sideToMove = ~sideToMove;
@@ -1656,7 +1667,9 @@ void Position::undo_null_move() {
 
     assert(!checkers());
 
-    st         = st->previous;
+    stateIdx   = (stateIdx - 1) & (MAX_HIST - 1);
+    st         = &stateInfos[stateIdx];
+    --histDepth;
     sideToMove = ~sideToMove;
 }
 
@@ -1958,7 +1971,7 @@ bool Position::see_ge(Move m, int threshold) const {
 
 
 // A lighter version of do_move(), used in chasing detection
-std::pair<Piece, int> Position::do_move(Move m) {
+std::pair<Piece, int> Position::do_move_lite(Move m) {
 
     assert(capture(m));
 
@@ -2090,7 +2103,7 @@ SkyChaseMap Position::sky_chased(Color c) {
             Bitboard recaptures = attackers_to(to, (pieces() ^ from) | to) & pieces(~sideToMove);
             if (recaptures)
             {
-                const auto [captured, id] = do_move(m);
+                const auto [captured, id] = do_move_lite(m);
                 while (recaptures)
                 {
                     Square sq = pop_lsb(recaptures);
@@ -2219,7 +2232,7 @@ ChaseMap Position::chased(Color c) {
                     }
                     else
                     {
-                        const auto [captured, id] = do_move(m);
+                        const auto [captured, id] = do_move_lite(m);
                         while (recaptures)
                         {
                             Square s = pop_lsb(recaptures);
@@ -2305,8 +2318,7 @@ bool Position::hidden_root_check(
         const bool capturedTarget = (chk.to_sq() == targetSq);
         const int  chkGain        = hidden_root_piece_val(type_of(piece_on(chk.to_sq())));
 
-        StateInfo chkSt;
-        do_move(chk, chkSt);
+        do_move(chk);
 
         bool allDefeated = true;
         for (const auto& ev : MoveList<ALL>(*this))
@@ -2317,8 +2329,7 @@ bool Position::hidden_root_check(
                                       : (ev.from_sq() == targetSq ? ev.to_sq() : targetSq);
             const int    nextBal    = balance + chkGain - evLoss;
 
-            StateInfo evSt;
-            do_move(ev, evSt);
+            do_move(ev);
 
             bool evDefeated = false;
             if (nextTarget == SQ_NONE)
@@ -2345,8 +2356,7 @@ bool Position::hidden_root_check(
                             break;
                         }
 
-                        StateInfo capSt;
-                        do_move(cap, capSt);
+                        do_move(cap);
                         bool     recapturable = false;
                         Bitboard recs =
                           attackers_to(nextTarget, pieces()) & pieces(sideToMove);
@@ -2394,28 +2404,25 @@ bool Position::hidden_root_check(
 
 bool Position::has_hidden_root(Move captureMove) {
     // Prepare a temporary StateInfo consistent with the (possibly swapped) sideToMove.
-    StateInfo* origSt = st;
-    StateInfo  rootSt = *origSt;
-    st                = &rootSt;
+    StateInfo savedSt = *st;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
     clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
-        st = origSt;
+        *st = savedSt;
         return false;
     }
 
     const int victimVal = hidden_root_piece_val(type_of(piece_on(captureMove.to_sq())));
-    StateInfo capSt;
-    do_move(captureMove, capSt);
+    do_move(captureMove);
 
     int        nodesLeft = 128;
     const bool found =
       hidden_root_check(captureMove.to_sq(), -victimVal, 0, 3, nodesLeft);
 
     undo_move(captureMove);
-    st = origSt;
+    *st = savedSt;
     return found;
 }
 
@@ -2432,8 +2439,7 @@ bool Position::has_forced_mate_in(int maxChecks, int& nodesLeft) {
         if (!gives_check(m))
             continue;
 
-        StateInfo chkSt;
-        do_move(m, chkSt);
+        do_move(m);
 
         MoveList<ALL> evasions(*this);
         if (evasions.size() == 0)
@@ -2452,8 +2458,7 @@ bool Position::has_forced_mate_in(int maxChecks, int& nodesLeft) {
                     allMated = false;
                     break;
                 }
-                StateInfo evSt;
-                do_move(ev, evSt);
+                do_move(ev);
                 const bool mated = has_forced_mate_in(maxChecks - 1, nodesLeft);
                 undo_move(ev);
                 if (!mated)
@@ -2499,8 +2504,7 @@ int Position::chinese_see_on_square(Square sq, int balance, Color attackerColor,
         if (!legal(m))
             continue;
 
-        StateInfo nextSt;
-        do_move(m, nextSt);
+        do_move(m);
         const int nextBal = maximizing ? (balance + gain) : (balance - gain);
         const int score   = chinese_see_on_square(sq, nextBal, attackerColor, depth + 1, nodesLeft);
         undo_move(m);
@@ -2520,15 +2524,13 @@ int Position::chinese_see_on_square(Square sq, int balance, Color attackerColor,
 //   - After every legal recapture, the attacker still wins net material on `to`
 //     (少根 / 長劫) or wins net material via a check-skewer (將軍抽吃劫子).
 bool Position::chinese_is_protected(Move captureMove) {
-    StateInfo* origSt = st;
-    StateInfo  rootSt = *origSt;
-    st                = &rootSt;
+    StateInfo savedSt = *st;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
     clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
-        st = origSt;
+        *st = savedSt;
         return true;
     }
 
@@ -2537,8 +2539,7 @@ bool Position::chinese_is_protected(Move captureMove) {
     const int    victimVal    = hidden_root_piece_val(type_of(piece_on(to)));
     const int    attackerVal  = hidden_root_piece_val(type_of(piece_on(captureMove.from_sq())));
 
-    StateInfo capSt;
-    do_move(captureMove, capSt);
+    do_move(captureMove);
 
     bool     hasTrueRoot = false;
     Bitboard recaps      = attackers_to(to, pieces()) & pieces(sideToMove);
@@ -2549,8 +2550,7 @@ bool Position::chinese_is_protected(Move captureMove) {
         if (!legal(recap))
             continue;
 
-        StateInfo recSt;
-        do_move(recap, recSt);
+        do_move(recap);
 
         // 1. Fake root (假根): recapturing allows the attacker a forced checkmate.
         int        mateNodes = 64;
@@ -2579,7 +2579,7 @@ bool Position::chinese_is_protected(Move captureMove) {
     }
 
     undo_move(captureMove);
-    st = origSt;
+    *st = savedSt;
     return hasTrueRoot;
 }
 
@@ -2587,25 +2587,22 @@ bool Position::chinese_is_protected(Move captureMove) {
 // ChineseRule: an attacker that cannot leave its defensive post without getting
 // immediately checkmated (離開要道即自殺) does not count as chasing.
 bool Position::chinese_capture_is_suicide(Move captureMove) {
-    StateInfo* origSt = st;
-    StateInfo  rootSt = *origSt;
-    st                = &rootSt;
+    StateInfo savedSt = *st;
     st->checkersBB    = checkers_to(~sideToMove, king_square(sideToMove));
     clear_extra_bitboards();
 
     if (!legal(captureMove))
     {
-        st = origSt;
+        *st = savedSt;
         return true;
     }
 
-    StateInfo capSt;
-    do_move(captureMove, capSt);
+    do_move(captureMove);
     int        nodesLeft = 64;
     const bool suicide   = has_forced_mate_in(2, nodesLeft);
     undo_move(captureMove);
 
-    st = origSt;
+    *st = savedSt;
     return suicide;
 }
 
@@ -2627,12 +2624,10 @@ bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) 
     if (oppAttackers == 0)
         return false;
 
-    StateInfo* origSt  = st;
     const Color origStm = sideToMove;
-    StateInfo  rootSt  = *origSt;
-    st                 = &rootSt;
-    sideToMove         = opp;
-    st->checkersBB     = checkers_to(c, king_square(opp));
+    StateInfo   savedSt = *st;
+    sideToMove          = opp;
+    st->checkersBB      = checkers_to(c, king_square(opp));
     clear_extra_bitboards();
 
     // First verify opponent does not already have an unstoppable checking mate
@@ -2658,7 +2653,7 @@ bool Position::chinese_is_defensive_hold_chase(Square from, Square to, Color c) 
     }
 
     sideToMove = origStm;
-    st         = origSt;
+    *st        = savedSt;
     return isHold;
 }
 
@@ -2679,8 +2674,7 @@ u16 Position::chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, in
         const int chkGain =
           capture(chk) ? hidden_root_piece_val(type_of(piece_on(chk.to_sq()))) : 0;
 
-        StateInfo chkSt;
-        do_move(chk, chkSt);
+        do_move(chk);
 
         MoveList<ALL> evasions(*this);
         if (evasions.size() == 0)
@@ -2710,8 +2704,7 @@ u16 Position::chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, in
               capture(ev) ? hidden_root_piece_val(type_of(piece_on(ev.to_sq()))) : 0;
             const int balAfterEv = balSoFar + chkGain - evLoss;
 
-            StateInfo evSt;
-            do_move(ev, evSt);
+            do_move(ev);
 
             u16 evVictims = 0;
             for (const auto& cap : MoveList<ALL>(*this))
@@ -2727,8 +2720,7 @@ u16 Position::chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, in
                 if (balAfterEv + gain <= 0)
                     continue;
 
-                StateInfo capSt;
-                do_move(cap, capSt);
+                do_move(cap);
                 int       seeNodes = 16;
                 const int net      = chinese_see_on_square(to, balAfterEv + gain, c, 0, seeNodes);
                 undo_move(cap);
@@ -2754,10 +2746,8 @@ u16 Position::chinese_check_skewer_dfs(Color c, int checksLeft, int balSoFar, in
 }
 
 u16 Position::chinese_check_skewer_victims(Color c) {
-    StateInfo*  origSt  = st;
     const Color origStm = sideToMove;
-    StateInfo   rootSt  = *origSt;
-    st                  = &rootSt;
+    StateInfo   savedSt = *st;
     sideToMove          = c;
     st->checkersBB      = checkers_to(~c, king_square(c));
     clear_extra_bitboards();
@@ -2766,7 +2756,7 @@ u16 Position::chinese_check_skewer_victims(Color c) {
     u16 victims   = chinese_check_skewer_dfs(c, 2, 0, nodesLeft);
 
     sideToMove = origStm;
-    st         = origSt;
+    *st        = savedSt;
     return victims;
 }
 
@@ -2778,7 +2768,6 @@ bool Position::has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft) {
     if (d >= maxDepth || nodesLeft <= 0)
         return false;
 
-    StateInfo tempSt[2];
     for (const auto& check : MoveList<ALL>(*this))
     {
         if (!gives_check(check))
@@ -2787,7 +2776,7 @@ bool Position::has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft) {
         if (--nodesLeft <= 0)
             return false;
 
-        do_move(check, tempSt[0]);
+        do_move(check);
         bool solvable = false;
 
         if (d + 1 >= maxDepth)
@@ -2797,7 +2786,7 @@ bool Position::has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft) {
         {
             for (const auto& evasion : MoveList<ALL>(*this))
             {
-                do_move(evasion, tempSt[1]);
+                do_move(evasion);
                 solvable = !has_mate_threat_dfs(d + 1, maxDepth, nodesLeft);
                 undo_move(evasion);
                 if (solvable)
@@ -2824,8 +2813,7 @@ bool Position::has_mate_threat(Depth d, int maxDepth, const TranspositionTable* 
 
     if (d == -1)
     {
-        StateInfo nullSt;
-        do_null_move(nullSt);
+        do_null_move();
 
         bool mateThreat = false;
 
@@ -2925,9 +2913,11 @@ bool Position::mate_threat_without(Square s, int maxDepth) const {
     if (run)
         packed += char('0' + run);
 
-    StateInfo si;
-    Position  tmp;
-    if (tmp.set(packed + f.substr(end), &si))
+    thread_local std::unique_ptr<Position> tmpPtr;
+    if (!tmpPtr)
+        tmpPtr = std::make_unique<Position>();
+    Position& tmp = *tmpPtr;
+    if (tmp.set(packed + f.substr(end)))
         return true;  // cannot tell: keep the threat
     if (tmp.checkers())
         return true;  // removing the piece opens a check: the threat does not depend on it
@@ -2937,24 +2927,32 @@ bool Position::mate_threat_without(Square s, int maxDepth) const {
 
 // Collects up to maxPlies SkyMoveRecords of the moves leading to this position, most
 // recent first, on a scratch copy (the board is rolled back, nothing is written to
-// the shared StateInfo chain). Returns the number of records.
+// the StateInfo ring). Returns the number of records.
 int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
 
-    Position scratch;
-    std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
-    std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
+    thread_local std::unique_ptr<Position> scratchPtr;
+    if (!scratchPtr)
+        scratchPtr = std::make_unique<Position>();
+    Position& scratch = *scratchPtr;
+    std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, scratchDirties));
 
-    int n = 0;
+    int       n       = 0;
+    const int maxHist = std::min(histDepth, MAX_HIST - 1);
     // A null move (pliesFromNull == 0) keeps the previous move in its state: stop.
-    while (n < maxPlies && scratch.st && scratch.st->previous && scratch.st->pliesFromNull > 0
-           && scratch.st->move.is_ok())
+    while (n < maxPlies && n < maxHist)
     {
-        StateInfo*    cur   = scratch.st;
+        const StateInfo*    cur    = state_at(n);
+        const StateInfo*    prev   = state_at(n + 1);
+        const SkyStateInfo* curSky = sky_state_at(n);
+        if (cur->pliesFromNull <= 0 || !cur->move.is_ok())
+            break;
+        scratch.load_scratch_state(cur);
+
         const Color   mover = ~scratch.sideToMove;
         SkyMoveRecord r{};
         r.check   = bool(cur->checkersBB);
         r.capture = cur->capturedPiece != NO_PIECE;
-        r.evasion = bool(cur->previous->checkersBB);
+        r.evasion = bool(prev->checkersBB);
 
         if (r.check)
         {
@@ -2971,8 +2969,8 @@ int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
 
         if (r.capture)
         {
-            scratch.undo_move(cur->move, cur->capturedPiece, cur->skyCapturedId);
-            scratch.st = cur->previous;
+            scratch.undo_move(cur->move, cur->capturedPiece, curSky->skyCapturedId);
+            scratch.load_scratch_state(prev);
         }
         else
         {
@@ -2989,7 +2987,7 @@ int Position::sky_records(SkyMoveRecord* out, int maxPlies, int killParity) {
 
             SkyChaseMap after = scratch.sky_chased(mover);
             scratch.undo_move(cur->move, NO_PIECE, 0);
-            scratch.st         = cur->previous;
+            scratch.load_scratch_state(prev);
             SkyChaseMap before = scratch.sky_chased(mover);
             SkyChaseMap exact  = after.exact_diff(before);
             r.victims          = exact.victims();
@@ -3165,8 +3163,7 @@ bool Position::sky_counter_forbidden(Move m, const SkyMoveRecord* hist, int own)
 
     const bool kills = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
 
-    StateInfo si;
-    do_move(m, si);
+    do_move(m);
     SkyMoveRecord last;
     const int     got = sky_records(&last, 1, kills ? 0 : -1);
     undo_move(m);
@@ -3193,17 +3190,13 @@ void Position::publish_sky_history() {
     if (kills)
         sky_records(rec[1], SkyCounterPlies, 1);
 
-    StateInfo* s[SkyCounterPlies];
-    StateInfo* p = st;
-    for (int i = 0; i < n; ++i, p = p->previous)
-        s[i] = p;
-
     for (int i = n - 1; i >= 0; --i)
     {
         const SkyMoveRecord& r   = rec[kills ? (i & 1) : 0][i];
-        const u8             run = i + 2 < n ? s[i + 2]->skyMaybeRun : 0;
-        s[i]->skyMaybeRun        = sky_offensive(r) ? u8(std::min(run + 1, 255)) : 0;
-        s[i]->skyChasers         = SKY_UNCOMPUTED;
+        const u8             run = i + 2 < n ? sky_state_at(i + 2)->skyMaybeRun : 0;
+        SkyStateInfo*        si  = sky_state_at(i);
+        si->skyMaybeRun          = sky_offensive(r) ? u8(std::min(run + 1, 255)) : 0;
+        si->skyChasers           = SKY_UNCOMPUTED;
     }
 }
 
@@ -3215,9 +3208,10 @@ void Position::publish_sky_history() {
 // costs a few instructions.
 bool Position::sky_chase_exceeded() {
 
-    StateInfo* const  cur = st;
-    const StateInfo*  pp  = cur->previous->previous;
-    const bool        qizhe = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
+    const StateInfo*    cur    = st;
+    SkyStateInfo* const curSky = sky_state();
+    const SkyStateInfo* ppSky  = histDepth >= 2 ? sky_state_at(2) : nullptr;
+    const bool          qizhe  = RuleConfig::repetitionRule == RuleConfig::RepetitionRule::QIZHE;
 
     bool maybe = false;
     if (cur->capturedPiece == NO_PIECE && cur->move.is_ok())
@@ -3271,11 +3265,11 @@ bool Position::sky_chase_exceeded() {
             }
         }
     }
-    const u8 run     = maybe ? u8(std::min((pp ? pp->skyMaybeRun : 0) + 1, 255)) : 0;
-    cur->skyMaybeRun = run;
+    const u8 run       = maybe ? u8(std::min((ppSky ? ppSky->skyMaybeRun : 0) + 1, 255)) : 0;
+    curSky->skyMaybeRun = run;
 
     // Pure 连将 is skyCheckRun's job.
-    if (run < 7 || cur->skyCheckRun >= run)
+    if (run < 7 || curSky->skyCheckRun >= run)
         return false;
 
     return sky_chase_verify(run);
@@ -3286,45 +3280,50 @@ bool Position::sky_chase_exceeded() {
 // large scratch objects do not burden every rule_judge() call.
 bool Position::sky_chase_verify(int run) {
 
-    StateInfo* const cur = st;
+    const StateInfo*    cur    = st;
+    SkyStateInfo* const curSky = sky_state();
 
     auto fill = [&](int plies) {
-        Position scratch;
-        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
-        std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
-        scratch.set_sky_info(plies);
+        thread_local std::unique_ptr<Position> scratchPtr;
+        if (!scratchPtr)
+            scratchPtr = std::make_unique<Position>();
+        Position& scratch = *scratchPtr;
+        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, scratchDirties));
+        scratch.set_sky_info(*this, plies);
     };
 
-    constexpr int MaxOwn = SkyCounterPlies / 2;
-    const int     own    = std::min<int>(run, MaxOwn);
+    constexpr int MaxOwn  = SkyCounterPlies / 2;
+    const int     own     = std::min<int>(run, MaxOwn);
+    const int     maxHist = std::min(histDepth, MAX_HIST - 1);
 
     // SkyRule and QiZheRule: the Sky info (including QiZheRule kills, stored as
     // skyVictims = kingBit, skyCheckers = 1, skyChasers = moverBit) is cached in
-    // the StateInfo chain (shared with the descendants of this node), so every
-    // state is computed once per visit.
-    if (!sky_cached(cur))
+    // skyStates[], so every state is computed once per visit.
+    if (!sky_cached(curSky))
         fill(1);
-    if (!cur->checkersBB && !cur->skyVictims)
+    if (!cur->checkersBB && !curSky->skyVictims)
     {
-        cur->skyMaybeRun = 0;  // exact now: not offensive
+        curSky->skyMaybeRun = 0;  // exact now: not offensive
         return false;
     }
 
-    const StateInfo* chain[MaxOwn];
-    int              n = 0;
-    for (const StateInfo* p = cur; n < own && p && p->previous; p = p->previous->previous)
+    int chain[MaxOwn];
+    int n = 0;
+    for (int back = 0; n < own && back < maxHist; back += 2)
     {
+        const StateInfo*    p    = state_at(back);
+        const SkyStateInfo* pSky = sky_state_at(back);
         if (p->capturedPiece != NO_PIECE)
             break;
-        if (!sky_cached(p))
-            fill(2 * n + 1);
-        if (!sky_cached(p) || !(p->checkersBB || p->skyVictims))
+        if (!sky_cached(pSky))
+            fill(back + 1);
+        if (!sky_cached(pSky) || !(p->checkersBB || pSky->skyVictims))
             break;
-        chain[n++] = p;
-        if (!p->previous->previous)
+        chain[n++] = back;
+        if (back + 2 > maxHist)
             break;
     }
-    cur->skyMaybeRun = u8(n < own ? n : run);
+    curSky->skyMaybeRun = u8(n < own ? n : run);
     if (n < 7)
         return false;
 
@@ -3332,15 +3331,18 @@ bool Position::sky_chase_verify(int run) {
     bool        exceeded = false;
     for (int i = n - 1; i >= 0; --i)
     {
-        const StateInfo* p = chain[i];
-        SkyMoveRecord    r{};
+        const int           back = chain[i];
+        const StateInfo*    p    = state_at(back);
+        const StateInfo*    prev = state_at(back + 1);
+        const SkyStateInfo* pSky = sky_state_at(back);
+        SkyMoveRecord       r{};
         r.check       = bool(p->checkersBB);
-        r.evasion     = bool(p->previous->checkersBB);
-        r.kill        = !r.check && p->skyCheckers != 0;
-        r.checkers    = r.check ? p->skyCheckers : 0;
-        r.altCheckers = r.check ? p->skyAltCheckers : 0;
-        r.victims     = r.check ? p->skyChasers : p->skyVictims;
-        r.chasers     = r.check ? 0 : p->skyChasers;
+        r.evasion     = bool(prev->checkersBB);
+        r.kill        = !r.check && pSky->skyCheckers != 0;
+        r.checkers    = r.check ? pSky->skyCheckers : 0;
+        r.altCheckers = r.check ? pSky->skyAltCheckers : 0;
+        r.victims     = r.check ? pSky->skyChasers : pSky->skyVictims;
+        r.chasers     = r.check ? 0 : pSky->skyChasers;
         exceeded      = c.step(r);
     }
     return exceeded;
@@ -3353,7 +3355,7 @@ bool Position::sky_chase_verify(int run) {
 // copy of the identity board; only called for runs of 7 or more.
 bool Position::sky_check_exceeded() const {
 
-    const int run = st->skyCheckRun;
+    const int run = sky_state()->skyCheckRun;
     return run > 18 || run > sky_check_run_limit(false);
 }
 
@@ -3361,14 +3363,16 @@ bool Position::sky_check_exceeded() const {
 // draw (the opponent's run is 6 or more as well) or passing the 连将 limit loses.
 bool Position::sky_check_verdict() const {
 
-    return st->previous->skyCheckRun >= 6 || (st->skyCheckRun > 6 && sky_check_exceeded());
+    return (histDepth >= 1 && sky_state_at(1)->skyCheckRun >= 6)
+        || (sky_state()->skyCheckRun > 6 && sky_check_exceeded());
 }
 
 // 长将 vs 长将 in a repetition: the moves are played on with both 连将 limits.
 Value Position::sky_mutual_check(int ply) const {
 
-    const int r = sky_mutual_run(st->skyCheckRun, sky_check_run_limit(false),
-                                 st->previous->skyCheckRun, sky_check_run_limit(true));
+    const int r = sky_mutual_run(sky_state()->skyCheckRun, sky_check_run_limit(false),
+                                 histDepth >= 1 ? sky_state_at(1)->skyCheckRun : 0,
+                                 sky_check_run_limit(true));
     return r < 0 ? mate_in(ply) : r > 0 ? mated_in(ply) : VALUE_DRAW;
 }
 
@@ -3380,32 +3384,35 @@ int Position::sky_check_run_limit(bool prev) const {
     std::memcpy(id, idBoard, sizeof(id));
     // The king squares, followed back with the moves (a king is never captured).
     Square ksq[COLOR_NB] = {king_square(WHITE), king_square(BLACK)};
-    auto   back          = [&](const Move m, const StateInfo* s) {
+    auto   step_back     = [&](const Move m, const StateInfo* s, const SkyStateInfo* sSky) {
         for (Square& k : ksq)
             if (k == m.to_sq())
                 k = m.from_sq();
         id[m.from_sq()] = id[m.to_sq()];
-        id[m.to_sq()]   = s->capturedPiece != NO_PIECE ? s->skyCapturedId : 0;
+        id[m.to_sq()]   = s->capturedPiece != NO_PIECE ? sSky->skyCapturedId : 0;
     };
 
-    const StateInfo* p       = st;
-    Color            checked = sideToMove;  // the side to move at p
+    const int maxHist = std::min(histDepth, MAX_HIST - 1);
+    int       back    = 0;
+    Color     checked = sideToMove;  // the side to move at back
     if (prev)
     {
-        const Move m = p->move;
-        if (!m.is_ok() || !p->previous)
+        const StateInfo* p = state_at(back);
+        const Move       m = p->move;
+        if (!m.is_ok() || back >= maxHist)
             return 6;
-        back(m, p);
-        p       = p->previous;
+        step_back(m, p, sky_state_at(back));
+        ++back;
         checked = ~checked;
     }
-    const int run = std::min(int(p->skyCheckRun), 18);
+    const int run = std::min(int(sky_state_at(back)->skyCheckRun), 18);
     u16       ids = 0, common = 0xFFFF;
     u8        pieceRun[16] = {};
     for (int k = 0; k < run; ++k)
     {
-        u16      cur = 0;
-        Bitboard b   = p->checkersBB;
+        const StateInfo* p   = state_at(back);
+        u16              cur = 0;
+        Bitboard         b   = p->checkersBB;
         while (b)
             cur |= u16(1u << (id[sky_check_owner(pop_lsb(b), ksq[checked], p->move.to_sq(),
                                                  p->checkersBB)]
@@ -3426,11 +3433,12 @@ int Position::sky_check_run_limit(bool prev) const {
             break;
         for (int j = 0; j < 2; ++j)
         {
-            const Move m = p->move;
-            if (!m.is_ok() || !p->previous)
+            const StateInfo* pj = state_at(back);
+            const Move       m  = pj->move;
+            if (!m.is_ok() || back >= maxHist)
                 return 6;
-            back(m, p);
-            p = p->previous;
+            step_back(m, pj, sky_state_at(back));
+            ++back;
         }
     }
     // If a single piece checked on every move of a 6-check run (e.g. mutual check),
@@ -3442,32 +3450,31 @@ int Position::sky_check_run_limit(bool prev) const {
 
 
 // Fills the SkyRule state carried by each move while rolling the current line back.
-// Check and chase are classified as mutually exclusive move types; checking moves use
-// victims=0xffff and keep checker identities, while non-checking moves store the exact
-// newly-created victim/chaser relation. The information depends only on the two
-// positions around the move and on the persistent piece identities, so a state that
-// has already been computed (by any thread) is skipped and only rolled back over.
-// This runs on a scratch copy of the position: the board is rolled back, the shared
-// StateInfo chain receives the results.
-void Position::set_sky_info(int d) {
+// This runs on a scratch copy of the position: the board is rolled back, owner.skyStates[]
+// receives the results.
+void Position::set_sky_info(Position& owner, int d) {
 
-    for (int i = 0; i < d && st && st->previous; ++i)
+    const int maxHist = std::min(owner.histDepth, MAX_HIST - 1);
+    for (int i = 0; i < d && i < maxHist; ++i)
     {
-        StateInfo* cur = st;
+        const StateInfo* cur    = owner.state_at(i);
+        const StateInfo* prev   = owner.state_at(i + 1);
+        SkyStateInfo*    curSky = owner.sky_state_at(i);
         if (cur->pliesFromNull == 0 || !cur->move.is_ok())
             break;
+        load_scratch_state(cur);
 
         if (cur->capturedPiece != NO_PIECE)
         {
-            undo_move(cur->move, cur->capturedPiece, cur->skyCapturedId);
-            st = cur->previous;
+            undo_move(cur->move, cur->capturedPiece, curSky->skyCapturedId);
+            load_scratch_state(prev);
             continue;
         }
 
-        if (sky_cached(cur))
+        if (sky_cached(curSky))
         {
             undo_move(cur->move, NO_PIECE, 0);
-            st = cur->previous;
+            load_scratch_state(prev);
             continue;
         }
 
@@ -3490,9 +3497,9 @@ void Position::set_sky_info(int d) {
             // 将捉同时出现: the victims chased by the checking move itself.
             SkyChaseMap after = sky_chased(mover);
             undo_move(cur->move, NO_PIECE, 0);
-            st = cur->previous;
+            load_scratch_state(prev);
             SkyChaseMap before = sky_chased(mover);
-            sky_publish(cur, 0xFFFF, checkers, after.exact_diff(before).victims(), altCheckers);
+            sky_publish(curSky, 0xFFFF, checkers, after.exact_diff(before).victims(), altCheckers);
             continue;
         }
 
@@ -3513,15 +3520,15 @@ void Position::set_sky_info(int d) {
 
         SkyChaseMap after = sky_chased(mover);
         undo_move(cur->move, NO_PIECE, 0);
-        st = cur->previous;
+        load_scratch_state(prev);
         if (kill && type_of(piece_on(cur->move.from_sq())) == KING)
             kill = !has_mate_threat(0, 1);
         SkyChaseMap before = sky_chased(mover);
         SkyChaseMap exact  = after.exact_diff(before);
         if (kill && !exact.victims())
-            sky_publish(cur, kingBit, 1, moverBit);
+            sky_publish(curSky, kingBit, 1, moverBit);
         else
-            sky_publish(cur, exact.victims(), 0, exact.chasers());
+            sky_publish(curSky, exact.victims(), 0, exact.chasers());
     }
 }
 
@@ -3558,65 +3565,53 @@ Value Position::detect_sky_cycle(int d, int ply) {
 
     const Color currentSide = sideToMove;
 
-    // Collect the cycle states (most recent first) without touching the heap in the
-    // common case, and find out whether any of them still needs its Sky info.
-    StateInfo*              local[256];
-    std::vector<StateInfo*> heap;
-    StateInfo**             q = local;
-    if (d > int(sizeof(local) / sizeof(local[0])))
+    const int maxHist   = std::min(histDepth, MAX_HIST - 1);
+    int       n         = 0;
+    bool      allCached = true;
+    for (; n < d && n < maxHist; ++n)
     {
-        heap.resize(d);
-        q = heap.data();
-    }
-
-    int  n         = 0;
-    bool allCached = true;
-    for (StateInfo* p = st; p && p->previous && n < d; p = p->previous)
-    {
-        if (p->capturedPiece != NO_PIECE)
+        if (state_at(n)->capturedPiece != NO_PIECE)
             break;
-        q[n++] = p;
-        allCached &= sky_cached(p);
+        allCached &= sky_cached(sky_state_at(n));
     }
     if (n < d)
         return VALUE_DRAW;
 
     // Roll the cycle back on a scratch copy only for the states not yet computed.
-    // The board copy stops at the bloom filter; the StateInfo chain is shared.
     if (!allCached)
     {
-        Position scratch;
-        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
-        std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
-        scratch.set_sky_info(d);
+        thread_local std::unique_ptr<Position> scratchPtr;
+        if (!scratchPtr)
+            scratchPtr = std::make_unique<Position>();
+        Position& scratch = *scratchPtr;
+        std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, scratchDirties));
+        scratch.set_sky_info(*this, d);
     }
 
     auto loss_for = [&](Color offender) {
         return offender == currentSide ? mated_in(ply) : mate_in(ply);
     };
 
-    auto checked = [](const StateInfo* s) { return bool(s->checkersBB); };
+    auto checked = [&](int i) { return bool(state_at(i)->checkersBB); };
     // A check that also creates a chase in the same move (将捉同时出现; for checking
     // moves skyChasers holds the victims chased by that move) is a check inside the
     // cycle, but does not mark the start of a check/chase streak (棋例9 / 19).
-    auto pure_check = [](const StateInfo* s) { return s->checkersBB && !s->skyChasers; };
-    auto offends    = [](const StateInfo* s) { return s->checkersBB || s->skyVictims; };
+    auto pure_check = [&](int i) { return state_at(i)->checkersBB && !sky_state_at(i)->skyChasers; };
+    auto offends    = [&](int i) { return state_at(i)->checkersBB || sky_state_at(i)->skyVictims; };
 
     // A made moves 0,2,4,... and is the opponent of the side to move now.
     const Color AColor = ~currentSide;
     const Color BColor = currentSide;
 
-    const StateInfo* s0 = q[0];
-    const StateInfo* s1 = q[1];
-    const StateInfo* s2 = q[2];
-    const StateInfo* s3 = q[3];
+    const u16 v0 = sky_state_at(0)->skyVictims;
+    const u16 v1 = sky_state_at(1)->skyVictims;
+    const u16 v2 = sky_state_at(2)->skyVictims;
+    const u16 v3 = sky_state_at(3)->skyVictims;
 
-    const bool splitA     = s0->skyVictims && s2->skyVictims && !(s0->skyVictims & s2->skyVictims);
-    const bool splitB     = s1->skyVictims && s3->skyVictims && !(s1->skyVictims & s3->skyVictims);
-    const bool checkIdleA = (checked(s0) && s2->skyVictims == 0)
-                         || (checked(s2) && s0->skyVictims == 0);
-    const bool checkIdleB = (checked(s1) && s3->skyVictims == 0)
-                         || (checked(s3) && s1->skyVictims == 0);
+    const bool splitA     = v0 && v2 && !(v0 & v2);
+    const bool splitB     = v1 && v3 && !(v1 & v3);
+    const bool checkIdleA = (checked(0) && v2 == 0) || (checked(2) && v0 == 0);
+    const bool checkIdleB = (checked(1) && v3 == 0) || (checked(3) && v1 == 0);
 
     // Per side over the whole cycle: common victims (a check counts as attacking
     // everything), whether any move is a check, whether every move is offensive
@@ -3632,20 +3627,20 @@ Value Position::detect_sky_cycle(int d, int ply) {
     u16  identities[2] = {0, 0};
     for (int i = 0; i < d; ++i)
     {
-        const StateInfo* x    = q[i];
-        const int        side = i & 1;  // 0 = A, 1 = B
-        common[side] &= x->skyVictims;
-        if (checked(x))
+        const SkyStateInfo* xs   = sky_state_at(i);
+        const int           side = i & 1;  // 0 = A, 1 = B
+        common[side] &= xs->skyVictims;
+        if (checked(i))
         {
             anyCheck[side] = true;
-            identities[side] |= x->skyCheckers | x->skyAltCheckers;
+            identities[side] |= xs->skyCheckers | xs->skyAltCheckers;
         }
         else
         {
-            allOffend[side] = allOffend[side] && x->skyVictims;
-            anyKill[side] |= bool(x->skyCheckers);
-            anyChase[side] |= x->skyVictims && !x->skyCheckers;
-            identities[side] |= x->skyChasers;
+            allOffend[side] = allOffend[side] && xs->skyVictims;
+            anyKill[side] |= bool(xs->skyCheckers);
+            anyChase[side] |= xs->skyVictims && !xs->skyCheckers;
+            identities[side] |= xs->skyChasers;
         }
     }
     const u16 A = common[0];
@@ -3658,49 +3653,48 @@ Value Position::detect_sky_cycle(int d, int ply) {
 
     // 天天象棋 judges with per-side counters, so who started first matters. Only for
     // the verdicts below are the moves right before the cycle read as well (their Sky
-    // info is cached in the shared StateInfo chain like the cycle's own). all[i] is
-    // the state i plies back from now; side i & 1 (0 = A, 1 = B).
+    // info is cached in skyStates[] like the cycle's own). Index i is i plies back
+    // from now; side i & 1 (0 = A, 1 = B).
     constexpr int MaxExtraPlies = 64;
-    StateInfo*    all[256 + MaxExtraPlies];
-    int           total    = 0;
-    bool          capped   = false;  // the pre-cycle history was cut at MaxExtraPlies
-    auto          load_ext = [&]() {
+    int           total         = 0;
+    bool          capped        = false;  // the pre-cycle history was cut at MaxExtraPlies
+    auto          load_ext      = [&]() {
         if (total)
             return;
         if (d > 256)
         {
-            for (int i = 0; i < 256; ++i)
-                all[total++] = q[i];
+            total  = 256;
             capped = true;
             return;  // very long cycle: no pre-cycle information
         }
-        for (int i = 0; i < d; ++i)
-            all[total++] = q[i];
+        total       = d;
         int  m      = 0;
         bool cached = true;
-        for (StateInfo* p = q[d - 1]->previous; p && p->previous && m < MaxExtraPlies;
-             p            = p->previous)
+        for (int idx = d; idx < maxHist && m < MaxExtraPlies; ++idx)
         {
+            const StateInfo* p = state_at(idx);
             if (p->capturedPiece != NO_PIECE || p->pliesFromNull == 0)
                 break;  // 吃子后清空所有将和捉次数 (or a null move in the search)
-            all[total++] = p;
-            cached &= sky_cached(p);
+            ++total;
+            cached &= sky_cached(sky_state_at(idx));
             ++m;
         }
         capped = m == MaxExtraPlies;
         if (!cached)
         {
-            Position scratch;
-            std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, idBoard));
-            std::memcpy((void*) scratch.idBoard, (const void*) idBoard, sizeof(idBoard));
-            scratch.set_sky_info(d + m);
+            thread_local std::unique_ptr<Position> scratchPtr;
+            if (!scratchPtr)
+                scratchPtr = std::make_unique<Position>();
+            Position& scratch = *scratchPtr;
+            std::memcpy((void*) &scratch, (const void*) this, offsetof(Position, scratchDirties));
+            scratch.set_sky_info(*this, d + m);
         }
     };
 
     // Oldest index of a side's streak of moves satisfying pred (-1 if none).
     auto streak_oldest = [&](int side, auto pred) {
         int oldest = -1;
-        for (int i = side; i < total && sky_cached(all[i]) && pred(all[i]); i += 2)
+        for (int i = side; i < total && sky_cached(sky_state_at(i)) && pred(i); i += 2)
             oldest = i;
         return oldest;
     };
@@ -3727,8 +3721,8 @@ Value Position::detect_sky_cycle(int d, int ply) {
         if (!anyCheck[chaser] && victim)
         {
             load_ext();
-            auto chasing = [&](const StateInfo* x) {
-                return !x->checkersBB && (x->skyVictims & victim);
+            auto chasing = [&](int i) {
+                return !state_at(i)->checkersBB && (sky_state_at(i)->skyVictims & victim);
             };
             const int chaseOldest = streak_oldest(chaser, chasing);
             const int mixedOldest = streak_oldest(mixed, offends);
@@ -3738,18 +3732,18 @@ Value Position::detect_sky_cycle(int d, int ply) {
             // incrementing, matching SkyCounters::step().
             if (anyKill[mixed])
             {
-                auto counts = [](const StateInfo* x) {
-                    return bool(x->checkersBB) || !x->previous->checkersBB;
+                auto counts = [&](int i) {
+                    return bool(state_at(i)->checkersBB) || !state_at(i + 1)->checkersBB;
                 };
                 int extra[2] = {0, 0}, cycleCnt[2] = {0, 0};
                 for (int i = d + mixed; i <= mixedOldest; i += 2)
-                    extra[mixed] += counts(all[i]);
+                    extra[mixed] += counts(i);
                 for (int i = mixed; i < d; i += 2)
-                    cycleCnt[mixed] += counts(q[i]);
+                    cycleCnt[mixed] += counts(i);
                 for (int i = d + chaser; i <= chaseOldest; i += 2)
-                    extra[chaser] += counts(all[i]);
+                    extra[chaser] += counts(i);
                 for (int i = chaser; i < d; i += 2)
-                    cycleCnt[chaser] += counts(q[i]);
+                    cycleCnt[chaser] += counts(i);
 
                 int when[2];
                 for (int side = 0; side < 2; ++side)
@@ -3764,7 +3758,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
                         for (int i = d - 2 + side; i >= 0 && need > 0; i -= 2)
                         {
                             ++t;
-                            need -= counts(q[i]);
+                            need -= counts(i);
                         }
                     when[side] = need > 0 ? INT_MAX : side ? 2 * t - 1 : 2 * t;
                 }
@@ -3778,10 +3772,10 @@ Value Position::detect_sky_cycle(int d, int ply) {
             u16 ids        = 0;
             for (int i = mixed; i <= mixedOldest; i += 2)
             {
-                if (pure_check(all[i]))
+                const SkyStateInfo* xs = sky_state_at(i);
+                if (pure_check(i))
                     firstCheck = i;
-                ids |= checked(all[i]) ? (all[i]->skyCheckers | all[i]->skyAltCheckers)
-                                       : all[i]->skyChasers;
+                ids |= checked(i) ? (xs->skyCheckers | xs->skyAltCheckers) : xs->skyChasers;
             }
 
             int chasesBefore = 0, mixedBefore = 0;
@@ -3810,24 +3804,24 @@ Value Position::detect_sky_cycle(int d, int ply) {
     if (mixedA)
     {
         load_ext();
-        auto alt_counts = [](const StateInfo* x) {
-            return bool(x->checkersBB) || !x->previous->checkersBB;
+        auto alt_counts = [&](int i) {
+            return bool(state_at(i)->checkersBB) || !state_at(i + 1)->checkersBB;
         };
         int extra[2] = {0, 0}, cycleCnt[2] = {0, 0}, limit[2] = {12, 12};
         for (int side = 0; side < 2; ++side)
         {
             int oldest = streak_oldest(side, offends);
-            while (oldest >= d && checked(all[oldest]) && !pure_check(all[oldest]))
+            while (oldest >= d && checked(oldest) && !pure_check(oldest))
                 oldest -= 2;
             u16 ids = identities[side];
             for (int i = d + side; i <= oldest; i += 2)
             {
-                extra[side] += alt_counts(all[i]);
-                ids |= checked(all[i]) ? (all[i]->skyCheckers | all[i]->skyAltCheckers)
-                                       : all[i]->skyChasers;
+                const SkyStateInfo* xs = sky_state_at(i);
+                extra[side] += alt_counts(i);
+                ids |= checked(i) ? (xs->skyCheckers | xs->skyAltCheckers) : xs->skyChasers;
             }
             for (int i = side; i < d; i += 2)
-                cycleCnt[side] += alt_counts(q[i]);
+                cycleCnt[side] += alt_counts(i);
             limit[side] = anyKill[side] ? 6 : (ids & u16(ids - 1)) ? 18 : 12;
         }
         if (extra[0] == extra[1] && cycleCnt[0] == cycleCnt[1] && limit[0] == limit[1])
@@ -3846,7 +3840,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
                 for (int i = d - 2 + side; i >= 0 && need > 0; i -= 2)
                 {
                     ++t;
-                    need -= alt_counts(q[i]);
+                    need -= alt_counts(i);
                 }
             when[side] = need > 0 ? INT_MAX : side ? 2 * t - 1 : 2 * t;
         }
@@ -3859,17 +3853,17 @@ Value Position::detect_sky_cycle(int d, int ply) {
     // chase against check/idle alternation; a king move is explicitly exempt.
     if (!A && !B)
     {
-        auto current_piece_type = [&](const StateInfo* sm) {
-            Move m = sm->move;
+        auto current_piece_type = [&](int idx) {
+            Move m = state_at(idx)->move;
             if (!m.is_ok())
                 return NO_PIECE_TYPE;
             Piece pc = piece_on(m.to_sq());
             return pc == NO_PIECE ? NO_PIECE_TYPE : type_of(pc);
         };
 
-        if (splitA && checkIdleB && current_piece_type(s0) != KING)
+        if (splitA && checkIdleB && current_piece_type(0) != KING)
             return loss_for(AColor);
-        if (splitB && checkIdleA && current_piece_type(s1) != KING)
+        if (splitB && checkIdleA && current_piece_type(1) != KING)
             return loss_for(BColor);
         return VALUE_DRAW;
     }
@@ -3880,22 +3874,12 @@ Value Position::detect_sky_cycle(int d, int ply) {
     if (!A && B)
         return loss_for(BColor);
 
-    // 4. Pure chase against pure chase (长捉 vs 长捉). A streak goes back while each
-    //    chase shares a victim with the next one (same counter as
-    //    sky_last_move_exceeds()).
-    //    - The chases meet (one side chases a piece the other side chases with, e.g.
-    //      the chased piece blocks or uncovers the chase it answers, 棋例20 / 24 / 25
-    //      / 33): the side that started chasing first changes. The streaks
-    //      interleave, so the older start is the larger index (never equal); only
-    //      when both reach the end of a capped history is it unknown.
-    //    - Independent chases: each counter allows 6 moves and 6 回合双方连续长捉判和,
-    //      so the moves are played on: a side whose 7th chase comes while the other
-    //      has made fewer than 6 changes, otherwise it is a draw.
+    // 4. Pure chase against pure chase (长捉 vs 长捉).
     if (!anyCheck[0] && !anyCheck[1])
     {
         u16 victims[2] = {0, 0};
         for (int i = 0; i < d; ++i)
-            victims[i & 1] |= q[i]->skyVictims;
+            victims[i & 1] |= sky_state_at(i)->skyVictims;
         const bool meet = (victims[0] & identities[1]) || (victims[1] & identities[0]);
 
         load_ext();
@@ -3903,8 +3887,8 @@ Value Position::detect_sky_cycle(int d, int ply) {
         // same piece (a common victim of the cycle) is chased.
         auto chain_oldest = [&](int side, u16 victim) {
             int oldest = -1;
-            for (int i = side; i < total && sky_cached(all[i]) && !all[i]->checkersBB
-                               && (all[i]->skyVictims & victim);
+            for (int i = side; i < total && sky_cached(sky_state_at(i)) && !state_at(i)->checkersBB
+                               && (sky_state_at(i)->skyVictims & victim);
                  i += 2)
                 oldest = i;
             return oldest;
@@ -3929,7 +3913,7 @@ Value Position::detect_sky_cycle(int d, int ply) {
 
 // Detects chases from state st - d to state st (SkyRule and QiZheRule use
 // detect_sky_cycle() instead).
-Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
+Value Position::detect_chases(const Position& owner, int d, int ply, const TranspositionTable* tt) {
 
     using RR = RuleConfig::RepetitionRule;
 
@@ -3948,20 +3932,23 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
         u16 chase[COLOR_NB] = {0xFFFF, 0xFFFF};
         for (int i = 0; i < d; ++i)
         {
-            if (st->checkersBB)
+            const StateInfo* cur  = owner.state_at(i);
+            const StateInfo* prev = owner.state_at(i + 1);
+            load_scratch_state(cur);
+            if (cur->checkersBB)
                 return VALUE_DRAW;
             else if (!chase[~sideToMove])
             {
                 if (!chase[sideToMove])
                     break;
-                undo_move(st->move, st->capturedPiece);
-                st = st->previous;
+                undo_move(cur->move, cur->capturedPiece);
+                load_scratch_state(prev);
             }
             else
             {
                 u16 after = u16(chased(~sideToMove));
-                undo_move(st->move, st->capturedPiece);
-                st = st->previous;
+                undo_move(cur->move, cur->capturedPiece);
+                load_scratch_state(prev);
                 chase[sideToMove] &= after & ~u16(chased(sideToMove));
             }
         }
@@ -3995,15 +3982,17 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
 
         for (int i = 0; i < d; ++i)
         {
-            StateInfo*  cur   = st;
-            const Color mover = ~sideToMove;
+            const StateInfo* cur   = owner.state_at(i);
+            const StateInfo* prev  = owner.state_at(i + 1);
+            load_scratch_state(cur);
+            const Color      mover = ~sideToMove;
 
             if (hasIdle[WHITE] && hasIdle[BLACK])
                 break;
 
             auto step_back = [&]() {
                 undo_move(cur->move, cur->capturedPiece);
-                st = cur->previous;
+                load_scratch_state(prev);
             };
 
             // A check is a forbidden move by itself; a side already known to have
@@ -4016,7 +4005,7 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
             }
 
             // 26.1.2: the king stepping out of check -> idle whatever it uncovers.
-            if (cur->previous->checkersBB && type_of(piece_on(cur->move.to_sq())) == KING)
+            if (prev->checkersBB && type_of(piece_on(cur->move.to_sq())) == KING)
             {
                 hasIdle[mover] = true;
                 step_back();
@@ -4075,21 +4064,24 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
     // 对方一照一捉而己方长捉，长捉方不变作负。弈天规则 19、24 相同。
     for (int i = 0; i < d; ++i)
     {
-        const Color mover = ~sideToMove;
+        const StateInfo* cur   = owner.state_at(i);
+        const StateInfo* prev  = owner.state_at(i + 1);
+        load_scratch_state(cur);
+        const Color      mover = ~sideToMove;
 
         if (!chase[mover])
         {
             if (!chase[sideToMove])
                 break;
-            undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            undo_move(cur->move, cur->capturedPiece);
+            load_scratch_state(prev);
         }
-        else if (st->checkersBB)
+        else if (cur->checkersBB)
         {
             chase[mover] = 0;
             rooks[mover] = 0;
-            undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            undo_move(cur->move, cur->capturedPiece);
+            load_scratch_state(prev);
         }
         else
         {
@@ -4112,8 +4104,8 @@ Value Position::detect_chases(int d, int ply, const TranspositionTable* tt) {
                 }
             }
 
-            undo_move(st->move, st->capturedPiece);
-            st = st->previous;
+            undo_move(cur->move, cur->capturedPiece);
+            load_scratch_state(prev);
 
             // ChaseMap diff (victim, attacker): newly created chase pairs for this move.
             // operator& is an in-place set difference; the (void) cast keeps the side effect
@@ -4157,11 +4149,10 @@ bool Position::idle_repetition() const {
     if (end < 4)
         return false;
 
-    bool             idle = !st->checkersBB;
-    const StateInfo* stp  = st;
+    bool idle = !st->checkersBB;
     for (int i = 1; i <= end; ++i)
     {
-        stp = stp->previous;
+        const StateInfo* stp = state_at(i);
         idle &= !stp->checkersBB;
         if (!idle)
             return false;
@@ -4198,10 +4189,10 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
     // Root moves are already filtered with the full counters, see
     // Search::ThreadPool::start_thinking().
     if ((RuleConfig::repetitionRule == RR::SKY || RuleConfig::repetitionRule == RR::QIZHE)
-        && ((st->skyCheckRun >= 6 && sky_check_verdict())
+        && ((sky_state()->skyCheckRun >= 6 && sky_check_verdict())
             || (RuleConfig::skySearchChase && sky_chase_exceeded())))
     {
-        if (st->skyCheckRun >= 6 && st->previous->skyCheckRun >= 6)
+        if (sky_state()->skyCheckRun >= 6 && histDepth >= 1 && sky_state_at(1)->skyCheckRun >= 6)
         {
             result = VALUE_DRAW;
             apply_draw_rule(true);
@@ -4216,14 +4207,13 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
 
     if (st->repetition)
     {
-        int        cnt       = 0;
-        StateInfo* stp       = st->previous->previous;
-        bool       checkThem = st->checkersBB && stp->checkersBB;
-        bool       checkUs   = st->previous->checkersBB && stp->previous->checkersBB;
+        int  cnt       = 0;
+        bool checkThem = st->checkersBB && state_at(2)->checkersBB;
+        bool checkUs   = state_at(1)->checkersBB && state_at(3)->checkersBB;
 
         for (int i = 4; i <= end; i += 2)
         {
-            stp = stp->previous->previous;
+            const StateInfo* stp = state_at(i);
             checkThem &= bool(stp->checkersBB);
 
             if (stp->key == st->key)
@@ -4243,16 +4233,16 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                     {
                         if (RuleConfig::repetitionRule == RR::SKY
                             || RuleConfig::repetitionRule == RR::QIZHE)
-                            // QiZheRule is SkyRule plus 杀 (一步杀). Reads the shared
-                            // StateInfo chain; only rolls back a scratch copy when some
-                            // Sky info is missing.
                             result = detect_sky_cycle(i, ply);
                         else
                         {
-                            Position rollback;
-                            memcpy((void*) &rollback, (const void*) this, offsetof(Position, idBoard));
+                            thread_local std::unique_ptr<Position> rollbackPtr;
+                            if (!rollbackPtr)
+                                rollbackPtr = std::make_unique<Position>();
+                            Position& rollback = *rollbackPtr;
+                            std::memcpy((void*) &rollback, (const void*) this, offsetof(Position, idBoard));
                             rollback.init_id_board();
-                            result = rollback.detect_chases(i, ply, tt);
+                            result = rollback.detect_chases(*this, i, ply, tt);
                         }
                     }
                     else if (checkUs && checkThem
@@ -4284,17 +4274,21 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                     // Preserve the current ComputerRule false-mate safeguard.
                     if (st->repetition > 0)
                     {
-                        if (st->rule60 < RuleConfig::rule60Limit
-                            && stp->previous && st->previous->key == stp->previous->key
-                            && !(st->previous->repetition
-                                 && std::abs(st->previous->repetition) < i)
+                        const int maxHist = std::min(histDepth, MAX_HIST - 1);
+                        if (st->rule60 < RuleConfig::rule60Limit && i < maxHist
+                            && state_at(1)->key == state_at(i + 1)->key
+                            && !(state_at(1)->repetition
+                                 && std::abs(state_at(1)->repetition) < i)
                             && stp->capturedPiece == NO_PIECE && stp->move == st->move)
                         {
-                            StateInfo* prev = st->previous;
-                            while ((prev = prev->previous) != stp)
-                                if (prev->repetition)
+                            int j = 2;
+                            while (j < i)
+                            {
+                                if (state_at(j)->repetition)
                                     break;
-                            if (prev == stp)
+                                ++j;
+                            }
+                            if (j == i)
                                 return true;
                         }
                         break;
@@ -4303,7 +4297,7 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
             }
 
             if (i + 1 <= end)
-                checkUs &= bool(stp->previous->checkersBB);
+                checkUs &= bool(state_at(i + 1)->checkersBB);
         }
     }
 
@@ -4379,8 +4373,7 @@ bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) 
                 }
                 for (const auto& move : moves)
                 {
-                    StateInfo tempSt;
-                    do_move(move, tempSt);
+                    do_move(move);
                     bool mate = MoveList<ALL>(*this).size() == 0;
                     undo_move(move);
                     if (mate)
@@ -4428,7 +4421,7 @@ std::optional<PositionSetError> Position::flip() {
     std::getline(ss, token);  // Half and full moves
     f += token;
 
-    return set(f, st);
+    return set(f);
 }
 
 
@@ -4757,11 +4750,12 @@ Bitboard active_strip_mask(const Position& pos, Color c) {
 
 }  // namespace FortressConfig
 
-void Position::make_stripped_copy(Bitboard mask, Position& out, StateInfo& outSt) const {
-    std::memcpy(static_cast<void*>(&out), static_cast<const void*>(this), sizeof(Position));
-    outSt          = *st;
-    outSt.previous = nullptr;
-    out.st         = &outSt;
+void Position::make_stripped_copy(Bitboard mask, Position& out) const {
+    std::memcpy(static_cast<void*>(&out), static_cast<const void*>(this), offsetof(Position, stateInfos));
+    out.stateInfos[0] = *st;
+    out.stateIdx      = 0;
+    out.histDepth     = 0;
+    out.st            = &out.stateInfos[0];
     while (mask)
     {
         Square s  = pop_lsb(mask);
@@ -4770,7 +4764,7 @@ void Position::make_stripped_copy(Bitboard mask, Position& out, StateInfo& outSt
         {
             PieceType pt = type_of(pc);
             if (pt == ROOK || pt == KNIGHT || pt == CANNON)
-                outSt.majorMaterial[color_of(pc)] -= PieceValue[pt];
+                out.st->majorMaterial[color_of(pc)] -= PieceValue[pt];
             out.remove_piece(s);
         }
     }

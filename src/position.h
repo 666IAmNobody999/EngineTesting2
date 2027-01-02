@@ -159,19 +159,17 @@ class TranspositionTable;
 struct SharedHistories;
 
 // StateInfo struct stores information needed to restore a Position object to
-// its previous state when we retract a move. Whenever a move is made on the
-// board (by calling Position::do_move), a StateInfo object must be passed.
+// its previous state when we retract a move. Stored inside Position::stateInfos[MAX_HIST].
 
 struct alignas(64) StateInfo {
 
-    // Copied when making a move
+    // Copied when making a move (exact 64-byte cache line 0)
     Key   pawnKey;
     Key   minorPieceKey;
     Key   nonPawnKey[COLOR_NB];
     Value majorMaterial[COLOR_NB];
     i16   check10[COLOR_NB];
     int   rule60;
-    int   pliesFromNull;
     // Cached repetition look-behind window (resets on capture or null move) and
     // IronPawn mask (0 when off):
     //   bit 0: WHITE e3 center pawn unmoved
@@ -179,52 +177,40 @@ struct alignas(64) StateInfo {
     //   bit 2/3: two-knight handicap side's left/right corner rook (a0/i0 or a9/i9) unmoved
     //   bit 4/5: two-knight handicap side's straight rook on b0/h0 (or b9/h9) protected from enemy cannon
     //   bit 6: two-knight handicap side is BLACK (0 = WHITE)
-    // Together they occupy the same 4 bytes as the old int repWindow, so sizeof(StateInfo) is unchanged.
-    i16   repWindow;
+    u16   repWindow;
     u8    ironPawnMask;
 
-    // Not copied when making a move (will be recomputed anyhow)
-    Key        key;
-    Bitboard   checkersBB;
-    StateInfo* previous;
-    int        repetition;
-    Bitboard   blockersForKing[COLOR_NB];
-    Bitboard   pinners[COLOR_NB];
-    Bitboard   checkSquares[PIECE_TYPE_NB];
-    Bitboard   threats[PIECE_TYPE_NB];
-    bool       threatsComputed;
-    bool       needFullCheck;
-    Piece      capturedPiece;
+    // Recomputed by every move, filling cache line 0
+    Piece capturedPiece;
+    int   repetition;
+    int   pliesFromNull;
 
-    // SkyRule historical move state reconstructed from the supplied custom binary.
-    // The three u16 masks occupy the padding that precedes Move in the stock layout:
-    // victims attacked by the move, identities of checking pieces, and identities of
-    // chasing pieces. They are filled lazily while rolling a repetition cycle back.
-    u16        skyVictims;
-    u16        skyCheckers;
-    u16        skyChasers;
-    Move       move;
-
-    // Helper used only to keep our stable idBoard synchronized on full undo.
-    u8         skyCapturedId;
-
-    // SkyRule / QiZheRule: consecutive non-capturing checks of the side that made
-    // this move (0 when this move is not one), maintained by do_move(), and the
-    // mover's consecutive moves that may be offensive (check, chase or kill; a cheap
-    // superset filled by rule_judge(), exact for the game history).
-    u8         skyCheckRun;
-    u8         skyMaybeRun;
-    u16        skyAltCheckers;  // actual checking piece IDs (fits in 2-byte tail padding)
+    // Not copied when making a move (will be recomputed anyhow). A null move keeps the key.
+    alignas(64) Key key;
+    Bitboard        checkersBB;
+    Move            move;
+    bool            needFullCheck;
+    Bitboard        blockersForKing[COLOR_NB];
+    Bitboard        pinners[COLOR_NB];
+    alignas(64) Bitboard checkSquares[PIECE_TYPE_NB];
+    Bitboard             threats[PIECE_TYPE_NB];
 };
 
-static_assert(sizeof(StateInfo) % 64 == 0, "StateInfo must be 64-byte cache-line aligned");
+static_assert(sizeof(StateInfo) == 448 && offsetof(StateInfo, key) == 64);
 
-
-// A list to keep track of the position states along the setup moves (from the
-// start position to the position just before the search starts). Needed by
-// 'draw by repetition' detection. Use a std::deque because pointers to
-// elements are not invalidated upon list resizing.
-using StateListPtr = std::unique_ptr<std::deque<StateInfo>>;
+// SkyRule / QiZheRule per-ply sidecar state, stored in Position::skyStates[MAX_HIST]
+// and only touched when RuleConfig::uses_sky_state() is true.
+struct SkyStateInfo {
+    u16 skyVictims;
+    u16 skyCheckers;
+    u16 skyChasers;
+    u16 skyAltCheckers;
+    u8  skyCapturedId;
+    u8  skyCheckRun;
+    u8  skyMaybeRun;
+    u8  pad;
+};
+static_assert(sizeof(SkyStateInfo) == 12);
 
 // This error should be used whenever a position is suspected to be unsupported
 // by the engine. In particular positions that may cause hard errors like segmentation fault.
@@ -262,7 +248,8 @@ class Position {
     Position& operator=(const Position&) = delete;
 
     // FEN string input/output
-    std::optional<PositionSetError> set(const std::string& fenStr, StateInfo* si);
+    std::optional<PositionSetError> set(const std::string& fenStr);
+    void                            copy_state_infos(const Position& other);
     std::string                     fen() const;
 
     // Position representation
@@ -313,15 +300,14 @@ class Position {
     Piece captured_piece() const;
 
     // Doing and undoing moves
-    void do_move(Move m, StateInfo& newSt, const TranspositionTable* tt);
+    void do_move(Move m, const TranspositionTable* tt = nullptr);
     void do_move(Move                      m,
-                 StateInfo&                newSt,
                  bool                      givesCheck,
                  Dirties&                  dirties,
                  const TranspositionTable* tt,
                  const SharedHistories*    worker);
     void undo_move(Move m);
-    void do_null_move(StateInfo& newSt);
+    void do_null_move();
     void undo_null_move();
 
     // Static Exchange Evaluation
@@ -365,10 +351,18 @@ class Position {
     std::optional<PositionSetError> flip();
 
     StateInfo* state() const;
+    int        hist_depth() const;
+    u16        state_idx() const;
+    StateInfo* state_at(int back);
+    const StateInfo* state_at(int back) const;
+    SkyStateInfo* sky_state();
+    const SkyStateInfo* sky_state() const;
+    SkyStateInfo* sky_state_at(int back);
+    const SkyStateInfo* sky_state_at(int back) const;
 
     void put_piece(Piece pc, Square s);
     void remove_piece(Square s);
-    void make_stripped_copy(Bitboard mask, Position& out, StateInfo& outSt) const;
+    void make_stripped_copy(Bitboard mask, Position& out) const;
 
    private:
     // Initialization helpers (used while setting up a position)
@@ -385,11 +379,11 @@ class Position {
 #endif
     void move_piece(Square from, Square to, DirtyThreats* const dts = nullptr);
     void capture_piece(Square from, Square to, DirtyThreats* const dts);
-    std::pair<Piece, int> do_move(Move m);
+    std::pair<Piece, int> do_move_lite(Move m);
     void                  undo_move(Move m, Piece captured, int id = 0);
-    Value                 detect_chases(int d, int ply = 0, const TranspositionTable* tt = nullptr);
+    Value                 detect_chases(const Position& owner, int d, int ply = 0, const TranspositionTable* tt = nullptr);
     bool                  has_mate_threat_dfs(Depth d, int maxDepth, int& nodesLeft);
-    void                  set_sky_info(int d);
+    void                  set_sky_info(Position& owner, int d);
     Value                 detect_sky_cycle(int d, int ply = 0);
     bool                  sky_chase_exceeded();
     [[gnu::noinline]] bool sky_chase_verify(int run);
@@ -414,11 +408,18 @@ class Position {
     template<bool AfterMove = false>
     Key adjust_key60(Key k) const;
     template<bool SkyState>
-    void do_move_impl(Move m, StateInfo& newSt, bool givesCheck, Dirties& dirties, const SharedHistories* history);
+    void do_move_impl(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history);
     template<bool SkyState>
     void undo_move_impl(Move m);
     void update_iron_pawn_mask(Square from, Square to, Key& k);
     void init_id_board();
+    void load_scratch_state(const StateInfo* s) {
+        stateIdx                = 0;
+        histDepth               = 0;
+        stateInfos[0]           = *s;
+        stateInfos[0].repWindow = 0;
+        st                      = &stateInfos[0];
+    }
 
     // Data members
     alignas(64) std::array<Piece, 128>  board;
@@ -429,12 +430,17 @@ class Position {
     u64        midEncoding[COLOR_NB];
     StateInfo* st;
     int        gamePly;
+    int        histDepth;
+    u16        stateIdx;
     Color      sideToMove;
 
     // Board for chasing detection
     u8 idBoard[SQUARE_NB];
 
     Dirties scratchDirties;
+
+    alignas(64) StateInfo stateInfos[MAX_HIST];
+    SkyStateInfo          skyStates[MAX_HIST];
 };
 
 std::ostream& operator<<(std::ostream& os, const Position& pos);
@@ -542,7 +548,7 @@ sf_always_inline Bitboard Position::xattacks_by(PieceType pt, Color c, Bitboard 
 }
 
 inline Bitboard Position::threats_by(PieceType pt) const {
-    if (!st->threatsComputed)
+    if (!st->threats[ALL_PIECES])
         set_threats();
     return st->threats[pt];
 }
@@ -559,8 +565,8 @@ inline void Position::ensure_check_info() const {
 }
 
 inline void Position::clear_extra_bitboards() const {
-    st->checkSquares[ROOK] = 0;
-    st->threatsComputed    = false;
+    st->checkSquares[ROOK]  = 0;
+    st->threats[ALL_PIECES] = 0;
 }
 
 inline Bitboard Position::blockers_for_king(Color c) const {
@@ -736,12 +742,20 @@ inline void Position::capture_piece(Square from, Square to, DirtyThreats* const 
 #endif
 }
 
-inline void Position::do_move(Move m, StateInfo& newSt, const TranspositionTable* tt = nullptr) {
+inline void Position::do_move(Move m, const TranspositionTable* tt) {
     new (&scratchDirties.dirtyThreats) DirtyThreats;
-    do_move(m, newSt, gives_check(m), scratchDirties, tt, nullptr);
+    do_move(m, gives_check(m), scratchDirties, tt, nullptr);
 }
 
-inline StateInfo* Position::state() const { return st; }
+inline StateInfo*          Position::state() const { return st; }
+inline int                 Position::hist_depth() const { return histDepth; }
+inline u16                 Position::state_idx() const { return stateIdx; }
+inline StateInfo*          Position::state_at(int back) { return &stateInfos[(stateIdx - back) & (MAX_HIST - 1)]; }
+inline const StateInfo*    Position::state_at(int back) const { return &stateInfos[(stateIdx - back) & (MAX_HIST - 1)]; }
+inline SkyStateInfo*       Position::sky_state() { return &skyStates[stateIdx]; }
+inline const SkyStateInfo* Position::sky_state() const { return &skyStates[stateIdx]; }
+inline SkyStateInfo*       Position::sky_state_at(int back) { return &skyStates[(stateIdx - back) & (MAX_HIST - 1)]; }
+inline const SkyStateInfo* Position::sky_state_at(int back) const { return &skyStates[(stateIdx - back) & (MAX_HIST - 1)]; }
 
 }  // namespace Stockfish
 

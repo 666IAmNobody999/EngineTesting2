@@ -56,9 +56,11 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
             && popcount(pos.pieces(c, BISHOP) & cage) == FortressConfig::trappedB
             && popcount(pos.pieces(c, PAWN) & cage) == FortressConfig::trappedP)
         {
-            Position  cleanPos;
-            StateInfo cleanSt;
-            pos.make_stripped_copy(pos.pieces(c) & cage, cleanPos, cleanSt);
+            thread_local std::unique_ptr<Position> cleanPosPtr;
+            if (!cleanPosPtr)
+                cleanPosPtr = std::make_unique<Position>();
+            Position& cleanPos = *cleanPosPtr;
+            pos.make_stripped_copy(pos.pieces(c) & cage, cleanPos);
             thread_local Eval::NNUE::AccumulatorStack  tmpAcc;
             thread_local Eval::NNUE::AccumulatorCaches cleanCaches(network);
             thread_local const Eval::NNUE::Network*    cachedNet = &network;
@@ -100,9 +102,11 @@ Value Eval::evaluate_pure(const Eval::NNUE::Network&     network,
 Value Eval::evaluate_stripped(const Eval::NNUE::Network& network,
                               const Position&            pos,
                               Bitboard                   stripMask) {
-    Position  cleanPos;
-    StateInfo cleanSt;
-    pos.make_stripped_copy(stripMask, cleanPos, cleanSt);
+    thread_local std::unique_ptr<Position> cleanPosPtr;
+    if (!cleanPosPtr)
+        cleanPosPtr = std::make_unique<Position>();
+    Position& cleanPos = *cleanPosPtr;
+    pos.make_stripped_copy(stripMask, cleanPos);
     if (cleanPos.checkers())
         return VALUE_NONE;
 

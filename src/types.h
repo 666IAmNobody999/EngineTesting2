@@ -124,6 +124,8 @@ using Bitboard = u128;
 
 constexpr int MAX_MOVES = 128;
 constexpr int MAX_PLY   = 246;
+constexpr int MAX_HIST  = 512;
+static_assert((MAX_HIST & (MAX_HIST - 1)) == 0 && MAX_HIST >= MAX_PLY + 10 + 150 + 1);
 
 enum Color : u8 {
     WHITE,

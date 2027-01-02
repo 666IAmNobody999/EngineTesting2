@@ -493,12 +493,11 @@ Move choose(std::vector<Entry>& entries,
     {
         if (!legal.contains(e.move))
             continue;
-        StateInfo st;
-        pos.do_move(e.move, st);
-        bool             repeats = false;
-        const StateInfo* p       = st.previous;
-        for (int i = 1; p && i <= st.rule60 && !repeats; ++i, p = p->previous)
-            repeats = !(i & 1) && p->key == st.key;
+        pos.do_move(e.move);
+        bool      repeats = false;
+        const int maxBack = std::min({pos.hist_depth(), MAX_HIST - 1, pos.state()->rule60});
+        for (int i = 2; i <= maxBack && !repeats; i += 2)
+            repeats = pos.state_at(i)->key == pos.state()->key;
         pos.undo_move(e.move);
         if (!repeats)
             ok.push_back(e);
@@ -678,13 +677,12 @@ constexpr NumaAutoPolicy DefaultNumaPolicy = BundledL3Policy{32};
 Engine::Engine(std::optional<std::filesystem::path> path) :
     binaryDirectory(path ? CommandLine::get_binary_directory(*path) : std::filesystem::path{}),
     numaContext(NumaConfig::from_system(DefaultNumaPolicy)),
-    states(new std::deque<StateInfo>(1)),
     threads(),
     networkFile{std::nullopt, ""},
     network(numaContext, get_default_network()) {
 
     lastFen = StartFEN;
-    pos.set(StartFEN, &states->back());
+    pos.set(StartFEN);
 
     options.add(  //
       "Threads", Option(1, 1, MaxThreads, [this](const Option& o) {
@@ -1350,7 +1348,7 @@ void Engine::go(Search::LimitsType& limits) {
     }
     if (needTTClear)
         tt.clear(threads);
-    threads.start_thinking(pos, states, limits);
+    threads.start_thinking(pos, limits);
 }
 
 std::filesystem::path Engine::knowledge_path() const {
@@ -1564,8 +1562,7 @@ void Engine::avoid_sixty_move_draw(Search::LimitsType& limits) {
 
         // The offered piece must not be our last attacking piece (rook, knight,
         // cannon or pawn): losing it would turn the draw into a lost game.
-        StateInfo st;
-        pos.do_move(m, st);
+        pos.do_move(m);
         const int attackers = popcount(pos.pieces(us) & pos.pieces(ROOK, KNIGHT, CANNON, PAWN));
         bool      offer     = false;
         for (const auto& r : MoveList<ALL>(pos))
@@ -1663,8 +1660,7 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
     // Drop the old state and create a new one
     lastFen   = fen;
     lastMoves = moves;
-    states    = StateListPtr(new std::deque<StateInfo>(1));
-    auto err = pos.set(fen, &states->back());
+    auto err = pos.set(fen);
     if (err.has_value())
         return err;
 
@@ -1675,8 +1671,7 @@ std::optional<PositionSetError> Engine::set_position(const std::string&         
         if (m == Move::none())
             return PositionSetError("Illegal move: " + move);
 
-        states->emplace_back();
-        pos.do_move(m, states->back());
+        pos.do_move(m);
     }
 
     return std::nullopt;
@@ -1837,13 +1832,12 @@ void Engine::save_network(const std::optional<std::filesystem::path>& file) {
 // utility functions
 
 void Engine::trace_eval() const {
-    StateListPtr trace_states(new std::deque<StateInfo>(1));
-    Position     p;
-    p.set(pos.fen(), &trace_states->back());
+    auto p = std::make_unique<Position>();
+    p->set(pos.fen());
 
     verify_network();
 
-    sync_cout << "\n" << Eval::trace(p, *network) << sync_endl;
+    sync_cout << "\n" << Eval::trace(*p, *network) << sync_endl;
 }
 
 const OptionsMap& Engine::get_options() const { return options; }
