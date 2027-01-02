@@ -20,9 +20,7 @@
 #include <memory>
 #include <utility>
 
-#include "attacks.h"
 #include "misc.h"
-#include "position.h"
 #include "tune.h"
 #include "uci.h"
 #include "winperf.h"
@@ -72,9 +70,6 @@ int main(int argc, char* argv[]) {
 
     // Windows: make sure Large Pages can be used ("Lock pages in memory").
     WinPerf::ensure_lock_pages_right();
-
-    Attacks::init();
-    Position::init();
 
     auto cli = CommandLine(argc, argv);
     auto uci = std::make_unique<UCIEngine>(std::move(cli));

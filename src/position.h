@@ -189,7 +189,6 @@ struct alignas(64) StateInfo {
     alignas(64) Key key;
     Bitboard        checkersBB;
     Move            move;
-    bool            needFullCheck;
     Bitboard        blockersForKing[COLOR_NB];
     Bitboard        pinners[COLOR_NB];
     alignas(64) Bitboard checkSquares[PIECE_TYPE_NB];
@@ -241,8 +240,6 @@ Bitboard active_strip_mask(const class Position& pos, Color c);
 
 class Position {
    public:
-    static void init();
-
     Position()                           = default;
     Position(const Position&)            = delete;
     Position& operator=(const Position&) = delete;
@@ -585,7 +582,7 @@ inline Bitboard Position::check_squares(PieceType pt) const {
 }
 
 inline Key Position::key() const {
-    return adjust_key60(st->key) ^ (st->repetition ? make_key(1000) : 0);
+    return adjust_key60(st->key) ^ (st->repetition ? make_key(14) << 1 : 0);
 }
 
 template<bool AfterMove>
@@ -596,14 +593,14 @@ inline Key Position::adjust_key60(Key k) const {
     const int r = std::min(st->rule60, RuleConfig::rule60KeyCap);
     return r < (R60KeyStart - AfterMove)
            ? k
-           : k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth);
+           : k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth) << 1;
 }
 
-inline Key Position::pawn_key() const { return st->pawnKey; }
+inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }
 
-inline Key Position::minor_piece_key() const { return st->minorPieceKey; }
+inline Key Position::minor_piece_key() const { return st->minorPieceKey ^ sideToMove; }
 
-inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c]; }
+inline Key Position::non_pawn_key(Color c) const { return st->nonPawnKey[c] ^ sideToMove; }
 
 inline Value Position::major_material(Color c) const { return st->majorMaterial[c]; }
 

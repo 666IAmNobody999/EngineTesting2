@@ -88,7 +88,7 @@ struct PVMoves: public ValueList<Move, MAX_PLY + 1> {
 struct Stack {
     PVMoves*                    pv;
     PieceToHistory*             continuationHistory;
-    CorrectionHistory<PieceTo>* continuationCorrectionHistory;
+    PieceToCorrectionHistory* continuationCorrectionHistory;
     CaptureHistoryEntry*        captureEntry;
     int                         ply;
     Move                        currentMove;
@@ -562,7 +562,7 @@ class Worker {
     LowPlyHistory    lowPlyHistory;
 
     CapturePieceToHistory           captureHistory;
-    CorrectionHistory<Continuation> continuationCorrectionHistory;
+    ContinuationCorrectionHistory continuationCorrectionHistory;
 
     TTMoveHistory    ttMoveHistory;
     SharedHistories& sharedHistory;

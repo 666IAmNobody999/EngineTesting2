@@ -42,6 +42,7 @@
 #include "nnue/nnue_architecture.h"
 #include "tt.h"
 #include "uci.h"
+#include "zobrist.h"
 
 #ifdef USE_AVX2
     #include <immintrin.h>
@@ -150,10 +151,43 @@ inline void sky_invalidate(SkyStateInfo* s) {
 
 namespace Zobrist {
 
-Key psq[PIECE_NB][SQUARE_NB];
-Key side, noPawns;
-Key ironPawn[COLOR_NB];
-Key ironRook[4];
+// The least significant bit of keys is used to store the side to move.
+constexpr Key side = 1ULL;
+
+static_assert(
+  [] {
+      bool any = false;
+      for (int pc = 0; pc < PIECE_NB; ++pc)
+          for (int sq = 0; sq < SQUARE_NB; ++sq)
+              any |= (psq[pc][sq] & 1ULL);
+      return !any;
+  }(),
+  "Least significant bit of psq keys must be zero");
+
+struct IronKeys {
+    Key ironPawn[COLOR_NB];
+    Key ironRook[4];
+};
+
+constexpr IronKeys generate_iron_keys() {
+    IronKeys k{};
+    u64      s    = 0x9E3779B97F4A7C15ULL;
+    auto     next = [&s] {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        return Key(s * 2685821657736338717ULL) << 1;
+    };
+    k.ironPawn[WHITE] = next();
+    k.ironPawn[BLACK] = next();
+    for (int i = 0; i < 4; ++i)
+        k.ironRook[i] = next();
+    return k;
+}
+
+inline constexpr IronKeys ironKeys = generate_iron_keys();
+inline constexpr auto&    ironPawn = ironKeys.ironPawn;
+inline constexpr auto&    ironRook = ironKeys.ironRook;
 }
 
 namespace {
@@ -188,24 +222,6 @@ std::ostream& operator<<(std::ostream& os, const Position& pos) {
         os << UCIEngine::square(pop_lsb(b)) << " ";
 
     return os;
-}
-
-
-// Initializes at startup the various arrays used to compute hash keys
-void Position::init() {
-
-    PRNG rng(1070372);
-
-    for (Piece pc : Pieces)
-        for (Square s = SQ_A0; s <= SQ_I9; ++s)
-            Zobrist::psq[pc][s] = rng.rand<Key>();
-
-    Zobrist::side    = rng.rand<Key>();
-    Zobrist::noPawns = rng.rand<Key>();
-    Zobrist::ironPawn[WHITE] = rng.rand<Key>();
-    Zobrist::ironPawn[BLACK] = rng.rand<Key>();
-    for (int i = 0; i < 4; ++i)
-        Zobrist::ironRook[i] = rng.rand<Key>();
 }
 
 
@@ -400,10 +416,6 @@ void Position::compute_check_info() const {
 
     Square ksq = king_square(~sideToMove);
 
-    // We have to take special cares about the hollow cannons and checks
-    st->needFullCheck =
-      checkers() || (attacks_bb(ROOK, king_square(sideToMove)) & pieces(~sideToMove, CANNON));
-
     const auto [rookAtt, cannonAtt] = SliderMagics[ksq].attack_bb_both(ksq, pieces());
 
     st->checkSquares[PAWN]   = attacks_bb(PAWN_TO, ksq, sideToMove);
@@ -458,10 +470,10 @@ void Position::set_threats() const {
 // The function is only used when a new position is set up
 void Position::set_state() const {
 
-    st->key               = 0;
-    st->minorPieceKey     = 0;
-    st->nonPawnKey[WHITE] = st->nonPawnKey[BLACK] = 0;
-    st->pawnKey                                   = Zobrist::noPawns;
+    st->key               = 0ULL;
+    st->minorPieceKey     = 0ULL;
+    st->nonPawnKey[WHITE] = st->nonPawnKey[BLACK] = 0ULL;
+    st->pawnKey                                   = 0ULL;
     st->majorMaterial[WHITE] = st->majorMaterial[BLACK] = VALUE_ZERO;
     st->checkersBB = checkers_to(~sideToMove, king_square(sideToMove));
     st->move       = Move::none();
@@ -733,28 +745,23 @@ bool Position::legal(Move m) const {
     else if (!(attacks_bb(type_of(pc), from, pieces()) & to))
         return false;
 
-    Bitboard occupied = (pieces() ^ from) | to;
-
     ensure_check_info();
+
+    Bitboard occupied = (pieces() ^ from) | to;
 
     // If the moving piece is a king, check whether the destination square is
     // attacked by the opponent.
-    bool ok = false;
+    bool ok;
     if (type_of(piece_on(from)) == KING)
         ok = !(to & threats_by(ALL_PIECES));
-    // If we don't need full check. A non-king move is always legal when either:
-    // 1. Not moving a pinned piece.
-    // 2. Moving a pinned non-cannon piece and aligned with king.
-    // 3. Moving a pinned cannon and aligned with king but it's not a capture move.
-    else if (!checkers())
+    // Moving an unpinned piece cannot expose an attack.
+    else if (!checkers() && !(blockers_for_king(us) & from))
     {
-        if (!st->needFullCheck
-            && (!(blockers_for_king(us) & from)
-                || (((type_of(piece_on(from)) != CANNON) || !capture(m))
-                    && aligned(from, to, king_square(us)))))
+        // Only a quiet move onto a king ray can create a new cannon screen.
+        if (capture(m) || !(attacks_bb(ROOK, king_square(us)) & to))
             ok = true;
         else
-            ok = !(checkers_to(~us, king_square(us), occupied) & ~square_bb(to));
+            ok = !(attacks_bb(CANNON, king_square(us), occupied) & pieces(~us, CANNON));
     }
     else
         // A non-king move is legal if the king is not under attack after the move.
@@ -1694,8 +1701,6 @@ bool Position::see_ge(Move m, int threshold) const {
         return true;
 
     assert(color_of(piece_on(from)) == sideToMove);
-
-    ensure_check_info();
 
 #ifdef USE_AVX2
     using namespace Geometry;

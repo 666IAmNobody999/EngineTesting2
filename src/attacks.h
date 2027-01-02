@@ -74,10 +74,9 @@ struct Magic {
     }
 };
 
-void init();
-extern Magic BishopMagics[SQUARE_NB];
-extern Magic KnightMagics[SQUARE_NB];
-extern Magic KnightToMagics[SQUARE_NB];
+extern const std::array<Magic, SQUARE_NB> BishopMagics;
+extern const std::array<Magic, SQUARE_NB> KnightMagics;
+extern const std::array<Magic, SQUARE_NB> KnightToMagics;
 
 sf_always_inline const Magic& magic(Square s, PieceType pt) {
 
@@ -96,27 +95,32 @@ sf_always_inline const Magic& magic(Square s, PieceType pt) {
     }
 }
 
-extern Bitboard LineBB[SQUARE_NB][SQUARE_NB];
-extern Bitboard BetweenBB[SQUARE_NB][SQUARE_NB];
-extern Bitboard RayPassBB[SQUARE_NB][SQUARE_NB];
-extern Bitboard LeaperPassBB[SQUARE_NB][SQUARE_NB];
+using SquareBB     = std::array<Bitboard, SQUARE_NB>;
+using SquarePairBB = std::array<SquareBB, SQUARE_NB>;
 
+extern const SquarePairBB LineBB;
+extern const SquarePairBB BetweenBB;
+extern const SquarePairBB inverse_RayPassBB;
+extern const SquarePairBB LeaperPassBB;
+
+// horizontal/vertical line passing through s1 and s2
 inline Bitboard line_bb(Square s1, Square s2) {
-
     assert(is_ok(s1) && is_ok(s2));
     return LineBB[s1][s2];
 }
 
+// horizontal/vertical line segment or knight blocking square
+// between s1 and s2, excluding s1 but including s2
 inline Bitboard between_bb(Square s1, Square s2) {
-
     assert(is_ok(s1) && is_ok(s2));
     return BetweenBB[s1][s2];
 }
 
+// horizontal/vertical ray beyond s2 in the direction from s1 to s2,
+// excluding both s1 and s2
 inline Bitboard ray_pass_bb(Square s1, Square s2) {
-
     assert(is_ok(s1) && is_ok(s2));
-    return RayPassBB[s1][s2];
+    return inverse_RayPassBB[s2][s1];
 }
 
 inline Bitboard leaper_pass_bb(Square s1, Square s2) {
@@ -259,44 +263,44 @@ constexpr Bitboard lame_leaper_attack(Square s, Bitboard occupied) {
 }
 
 inline constexpr auto PseudoAttacks = [] {
-    std::array<std::array<Bitboard, SQUARE_NB>, PIECE_TYPE_NB + 3> PseudoAttacks{};
+    std::array<std::array<Bitboard, SQUARE_NB>, PIECE_TYPE_NB + 3> t{};
 
     for (Square s1 = SQ_A0; s1 <= SQ_I9; ++s1)
     {
-        PseudoAttacks[NO_PIECE_TYPE][s1] = pawn_attacks_bb<WHITE>(s1);
-        PseudoAttacks[PAWN][s1]          = pawn_attacks_bb<BLACK>(s1);
+        t[NO_PIECE_TYPE][s1] = pawn_attacks_bb<WHITE>(s1);
+        t[PAWN][s1]          = pawn_attacks_bb<BLACK>(s1);
 
-        PseudoAttacks[PAWN_TO - 1][s1] = pawn_attacks_to_bb<WHITE>(s1);
-        PseudoAttacks[PAWN_TO][s1]     = pawn_attacks_to_bb<BLACK>(s1);
+        t[PAWN_TO - 1][s1] = pawn_attacks_to_bb<WHITE>(s1);
+        t[PAWN_TO][s1]     = pawn_attacks_to_bb<BLACK>(s1);
 
-        PseudoAttacks[ROOK][s1]   = sliding_attack<ROOK>(s1, 0);
-        PseudoAttacks[BISHOP][s1] = lame_leaper_attack<BISHOP>(s1, 0);
-        PseudoAttacks[KNIGHT][s1] = lame_leaper_attack<KNIGHT>(s1, 0);
+        t[ROOK][s1]   = sliding_attack<ROOK>(s1, 0);
+        t[BISHOP][s1] = lame_leaper_attack<BISHOP>(s1, 0);
+        t[KNIGHT][s1] = lame_leaper_attack<KNIGHT>(s1, 0);
 
         // Only generate pseudo attacks in the palace squares for king and advisor
         for (int step : {NORTH, SOUTH, WEST, EAST})
         {
             if (Palace & s1)
-                PseudoAttacks[KING][s1] |= safe_destination(s1, step) & Palace;
+                t[KING][s1] |= safe_destination(s1, step) & Palace;
             // Unconstrained king
-            PseudoAttacks[KING + 3][s1] |= safe_destination(s1, step);
+            t[KING + 3][s1] |= safe_destination(s1, step);
         }
 
         for (int step : {NORTH_WEST, NORTH_EAST, SOUTH_WEST, SOUTH_EAST})
         {
             if (Palace & s1)
-                PseudoAttacks[ADVISOR][s1] |= safe_destination(s1, step) & Palace;
+                t[ADVISOR][s1] |= safe_destination(s1, step) & Palace;
             // Unconstrained advisor
-            PseudoAttacks[ADVISOR + 1][s1] |= safe_destination(s1, step);
+            t[ADVISOR + 1][s1] |= safe_destination(s1, step);
         }
     }
 
-    return PseudoAttacks;
+    return t;
 }();
 
 // Returns the pseudo attacks of the given piece type
 // assuming an empty board.
-sf_always_inline Bitboard attacks_bb(PieceType pt, Square s, Color c = COLOR_NB) {
+sf_always_inline constexpr Bitboard attacks_bb(PieceType pt, Square s, Color c = COLOR_NB) {
 
     assert(pt != KNIGHT_TO && ((pt != PAWN && pt != PAWN_TO) || c < COLOR_NB) && is_ok(s));
     if (pt != PAWN && pt != PAWN_TO)
@@ -307,33 +311,27 @@ sf_always_inline Bitboard attacks_bb(PieceType pt, Square s, Color c = COLOR_NB)
         return PseudoAttacks[c == WHITE ? PAWN_TO - 1 : PAWN_TO][s];
 }
 
-// Split rank/file lookup for rook and cannon attacks while pairing rook and
-// cannon entries in the same cache line.
+// Split rank/file lookup for rook and cannon attacks.
 struct alignas(64) SliderMagic {
 #ifdef USE_PEXT
-    Bitboard                       fileMask;         // Inner 8 squares of the file (ranks 1..8)
-    Bitboard                       pseudoAttacks;    // Rook attacks on an empty board
-    const MultiArray<u32, 256, 2>* fileAttacks;      // Pre-gapped for rank bits, ROOK or CANNON
-    const MultiArray<u8, 128, 2>*  rankAttacks;      // 8-bit rank attacks, ROOK or CANNON
-    u8                             fileShift;        // Bits of fileMask in lower 64-bit word
-    u8                             rankOccShift;     // Bit shift to extract 7 inner rank bits
-    u8                             rankAttackShift;  // Rank index (gap offset in fileAttacks)
-    u8                             attackShift;      // Bits of pseudoAttacks in lower 64-bit word
+    Bitboard                       fileMask;
+    Bitboard                       pseudoAttacks;
+    const MultiArray<u32, 256, 2>* fileAttacks;
+    const MultiArray<u8, 128, 2>*  rankAttacks;
+    u8                             fileShift;
+    u8                             rankOccShift;
+    u8                             rankAttackShift;
+    u8                             attackShift;
 
     template<PieceType Pt>
     sf_always_inline Bitboard attack_bb(Square s, Bitboard occupied) const {
         static_assert(Pt == ROOK || Pt == CANNON);
-        const u64 lo = u64(occupied);
-        const u64 hi = u64(occupied >> 64);
-
-        // Extract file and rank occupancies in parallel: the 7 inner squares of every rank
-        // (files B..H) never cross the 64-bit boundary (ranks 0..6 in lo, ranks 7..9 in hi).
+        const u64 lo   = u64(occupied);
+        const u64 hi   = u64(occupied >> 64);
         const u32 fidx = u32(pext(occupied, fileMask, fileShift));
         const u32 ridx = u32((((s >= SQ_A7) ? hi : lo) >> rankOccShift) & 0x7F);
-
-        // Merge rank attacks into the gap left by fileAttacks and deposit both with one pdep pair.
-        const u64 att = (*fileAttacks)[fidx][Pt == CANNON]
-                      | (u64((*rankAttacks)[ridx][Pt == CANNON]) << rankAttackShift);
+        const u64 att  = (*fileAttacks)[fidx][Pt == CANNON]
+                       | (u64((*rankAttacks)[ridx][Pt == CANNON]) << rankAttackShift);
         return (Bitboard(_pdep_u64(att >> attackShift, u64(pseudoAttacks >> 64))) << 64)
              | _pdep_u64(att, u64(pseudoAttacks));
     }
@@ -356,11 +354,11 @@ struct alignas(64) SliderMagic {
 #else
     using PairBB = std::array<Bitboard, 2>;
 
-    Bitboard      fileMask;      // Inner 8 squares of the file (ranks 1..8)
-    u64           fileMagic;     // Packs the 8 disjoint file bits into bits 56..63
-    const PairBB* rankAttacks;   // Direct rank bitboards for this square, ROOK or CANNON
-    const PairBB* fileAttacks;   // Direct file bitboards for this square, ROOK or CANNON
-    u8            rankOccShift;  // Bit shift to extract 7 inner rank bits
+    Bitboard      fileMask;
+    u64           fileMagic;
+    const PairBB* rankAttacks;
+    const PairBB* fileAttacks;
+    u8            rankOccShift;
 
     template<PieceType Pt>
     sf_always_inline Bitboard attack_bb(Square s, Bitboard occupied) const {
@@ -368,9 +366,6 @@ struct alignas(64) SliderMagic {
         const u64 lo   = u64(occupied);
         const u64 hi   = u64(occupied >> 64);
         const u32 ridx = u32((((s >= SQ_A7) ? hi : lo) >> rankOccShift) & 0x7F);
-
-        // For every file in 0..8, the 8 inner bits in lo and hi are disjoint and have
-        // 8 distinct residues mod 8, so one 64-bit multiply packs them without carry.
         const u32 fidx =
           u32((((lo & u64(fileMask)) | (hi & u64(fileMask >> 64))) * fileMagic) >> 56);
         return rankAttacks[ridx][Pt == CANNON] | fileAttacks[fidx][Pt == CANNON];
@@ -413,7 +408,7 @@ sf_always_inline Bitboard attacks_bb(PieceType pt, Square s, Bitboard occupied) 
     }
 }
 
-sf_always_inline Bitboard unconstrained_attacks_bb(PieceType pt, Square s) {
+sf_always_inline constexpr Bitboard unconstrained_attacks_bb(PieceType pt, Square s) {
 
     assert((pt == KING || pt == ADVISOR) && is_ok(s));
 
