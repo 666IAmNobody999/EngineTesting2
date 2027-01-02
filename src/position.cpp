@@ -806,7 +806,7 @@ bool Position::legal(Move m) const {
 // Search::Worker::do_move() via prefetch_key(), so tt is no longer used here.
 void Position::init_id_board() {
     std::memset(idBoard, 0, sizeof(idBoard));
-    u8 whiteId = 1, blackId = 1;
+    u8 whiteId = 0, blackId = 0;
     for (Square s = SQ_A0; s <= SQ_I9; ++s)
         if (board[s] != NO_PIECE)
             idBoard[s] = color_of(board[s]) == WHITE ? whiteId++ : blackId++;
