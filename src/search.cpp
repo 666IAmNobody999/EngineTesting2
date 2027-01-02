@@ -500,11 +500,9 @@ bool Search::Worker::iterative_deepening() {
                 || (!limits.use_time_management() && !limits.movetime && !limits.depth
                     && !limits.nodes && !limits.mate);
     // Forced Draw looks for draws on purpose, so it keeps repetitions.
-    // Normal play avoids an idle repetition while clearly better, unless an
-    // engine match / league / Elo test is detected (forced off).
+    // Normal play avoids an idle repetition while clearly better when enabled.
     avoidRepetitionOpt = bool(options["Avoid_Repetition"])
-                      && attackMode != AttackMode::FORCED_DRAW
-                      && !limits.engineMatch;
+                      && attackMode != AttackMode::FORCED_DRAW;
     avoidRepetition    = false;
 
     // Avoid_Exchange: disabled automatically in BareKing, HumanLikeBareKing,
