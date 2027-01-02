@@ -4172,7 +4172,7 @@ bool Position::idle_repetition() const {
     return false;
 }
 
-bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) {
+bool Position::rule_judge_slow(Value& result, int ply, const TranspositionTable* tt) {
 
     using RR = RuleConfig::RepetitionRule;
     using DR = RuleConfig::DrawRule;

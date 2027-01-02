@@ -323,6 +323,7 @@ class Position {
     Color side_to_move() const;
     int   game_ply() const;
     bool  rule_judge(Value& result, int ply = 0, const TranspositionTable* tt = nullptr);
+    bool  rule_judge_slow(Value& result, int ply = 0, const TranspositionTable* tt = nullptr);
     bool  idle_repetition() const;
     int   rule60_count() const;
     // chased() returns a ChaseMap (victim, attacker) pair set so that the
@@ -765,6 +766,17 @@ inline void Position::undo_move(Move m) {
 inline void Position::do_move(Move m, const TranspositionTable* tt) {
     new (&scratchDirties.dirtyThreats) DirtyThreats;
     do_move(m, gives_check(m), scratchDirties, tt, nullptr);
+}
+
+inline bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) {
+    if (!st->repetition && st->rule60 < 100 && gamePly < 400 && count<PAWN>() != 0) [[likely]]
+    {
+        if (!RuleConfig::uses_sky_state()) [[likely]]
+            return false;
+        if (!RuleConfig::skySearchChase && (!skyStates || skyStates[stateIdx].skyCheckRun < 6)) [[likely]]
+            return false;
+    }
+    return rule_judge_slow(result, ply, tt);
 }
 
 inline StateInfo*          Position::state() const { return st; }
