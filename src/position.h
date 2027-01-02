@@ -769,7 +769,8 @@ inline void Position::do_move(Move m, const TranspositionTable* tt) {
 }
 
 inline bool Position::rule_judge(Value& result, int ply, const TranspositionTable* tt) {
-    if (!st->repetition && st->rule60 < 100 && gamePly < 400 && count<PAWN>() != 0) [[likely]]
+    if (!st->repetition && st->rule60 < RuleConfig::rule60Limit && gamePly < 400
+        && count<PAWN>() != 0) [[likely]]
     {
         if (!RuleConfig::uses_sky_state()) [[likely]]
             return false;
