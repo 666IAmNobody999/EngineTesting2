@@ -49,6 +49,11 @@ Value evaluate(const NNUE::Network&           network,
                Eval::NNUE::AccumulatorStack&  accumulators,
                Eval::NNUE::AccumulatorCaches& caches);
 
+Value evaluate_pure(const NNUE::Network&           network,
+                    const Position&                pos,
+                    Eval::NNUE::AccumulatorStack&  accumulators,
+                    Eval::NNUE::AccumulatorCaches& caches);
+
 Value evaluate_stripped(const NNUE::Network& network, const Position& pos, Bitboard stripMask);
 }  // namespace Eval
 

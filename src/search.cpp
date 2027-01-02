@@ -797,7 +797,14 @@ bool Search::Worker::iterative_deepening() {
                 if (altLine && pvIdx)
                     adjustedDepth = std::min(adjustedDepth, altCap);
                 rootDelta = beta - alpha;
-                bestValue           = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
+                const bool usePureSearch =
+                  attackMode == AttackMode::BEST_MOVE && !avoidExchange && !avoidChasing && !evalShaping
+                  && !analysisMode && !limits.infinite
+                  && RuleConfig::drawRule == RuleConfig::DrawRule::NONE && !FortressConfig::active
+                  && !RuleConfig::ironPawnMode;
+                bestValue = usePureSearch
+                              ? search<Root, true>(rootPos, ss, alpha, beta, adjustedDepth, false)
+                              : search<Root, false>(rootPos, ss, alpha, beta, adjustedDepth, false);
 
                 // Bring the best move to the front. It is critical that sorting
                 // is done with a stable algorithm because all the values but the
@@ -2215,7 +2222,7 @@ void Search::Worker::clear() {
 
 
 // Main search function for both PV and non-PV nodes
-template<NodeType nodeType>
+template<NodeType nodeType, bool PureSearch>
 Value Search::Worker::search(
   Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, const bool cutNode) {
 
@@ -2223,10 +2230,21 @@ Value Search::Worker::search(
     constexpr bool rootNode = nodeType == Root;
     const bool     allNode  = !(PvNode || cutNode);
 
+    auto eval_pos = [&](const Position& p) -> Value {
+        if constexpr (PureSearch)
+            return Eval::evaluate_pure(network[numaAccessToken], p, accumulatorStack, refreshTable);
+        else
+            return evaluate(p);
+    };
 
     // Dive into quiescence search when the depth reaches zero
     if (depth <= 0)
-        return qsearch<PvNode ? PV : NonPV>(pos, ss, alpha, beta);
+        return qsearch<PvNode ? PV : NonPV, PureSearch>(pos, ss, alpha, beta);
+
+    // Delegate rare CN vs R endgame subtrees to the full search path for exact NFC
+    if constexpr (PureSearch)
+        if (pos.count<ROOK>() == 1 && pos.count<CANNON>() == 1 && pos.count<KNIGHT>() == 1) [[unlikely]]
+            return search<nodeType, false>(pos, ss, alpha, beta, depth, cutNode);
 
     // Limit the depth if extensions made it too large
     depth = std::min(depth, MAX_PLY - 1);
@@ -2281,7 +2299,12 @@ Value Search::Worker::search(
         if (pos.rule_judge(result, ss->ply, &tt))
         {
             if (result != VALUE_DRAW)
-                return attack_shape_win(result, pos, ss->ply);
+            {
+                if constexpr (PureSearch)
+                    return result;
+                else
+                    return attack_shape_win(result, pos, ss->ply);
+            }
             // Avoid_Repetition: a root move that repeats a position without
             // check or evasion in the cycle is scored just short of a mate.
             if (ss->ply == 1 && avoidRepetition && pos.idle_repetition())
@@ -2292,32 +2315,50 @@ Value Search::Worker::search(
         {
             assert(result != VALUE_DRAW);
 
-            const Color drawWinner =
-              (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
-               || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
-                ? BLACK
-              : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
-                 || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
-                ? WHITE
-                : COLOR_NB;
-
-            // 2 fold result is mate for us, the only chance for the opponent is to get a draw
-            // We can guarantee to get at least a draw score during searching for that line
-            if (result > VALUE_DRAW)
+            if constexpr (PureSearch)
             {
-                if (drawWinner != ~pos.side_to_move())
+                if (result > VALUE_DRAW)
                     alpha = std::max(alpha, VALUE_DRAW - 1);
+                else
+                    beta = std::min(beta, VALUE_DRAW + 1);
             }
-            // 2 fold result is mated for us, the only chance for us is to get a draw
-            // We can guarantee to get no more than a draw score during searching for that line
-            else if (drawWinner != pos.side_to_move())
-                beta = std::min(beta, VALUE_DRAW + 1);
+            else
+            {
+                const Color drawWinner =
+                  (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+                   || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
+                    ? BLACK
+                  : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
+                     || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
+                    ? WHITE
+                    : COLOR_NB;
+
+                // 2 fold result is mate for us, the only chance for the opponent is to get a draw
+                // We can guarantee to get at least a draw score during searching for that line
+                if (result > VALUE_DRAW)
+                {
+                    if (drawWinner != ~pos.side_to_move())
+                        alpha = std::max(alpha, VALUE_DRAW - 1);
+                }
+                // 2 fold result is mated for us, the only chance for us is to get a draw
+                // We can guarantee to get no more than a draw score during searching for that line
+                else if (drawWinner != pos.side_to_move())
+                    beta = std::min(beta, VALUE_DRAW + 1);
+            }
         }
 
-        if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY
-            || (limits.infinite && is_mainthread()
-                && main_manager()->checkMateReady.load(std::memory_order_relaxed)))
-            return (ss->ply >= MAX_PLY && !ss->inCheck) ? evaluate(pos) : value_draw(nodes);
+        if constexpr (PureSearch)
+        {
+            if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY)
+                return (ss->ply >= MAX_PLY && !ss->inCheck) ? eval_pos(pos) : value_draw(nodes);
+        }
+        else
+        {
+            if (threads.stop.load(std::memory_order_relaxed) || ss->ply >= MAX_PLY
+                || (limits.infinite && is_mainthread()
+                    && main_manager()->checkMateReady.load(std::memory_order_relaxed)))
+                return (ss->ply >= MAX_PLY && !ss->inCheck) ? eval_pos(pos) : value_draw(nodes);
+        }
 
         // Step 3. Mate distance pruning. Even if we mate at the next move our score
         // would be at best mate_in(ss->ply + 1), but if alpha is already bigger because
@@ -2359,16 +2400,17 @@ Value Search::Worker::search(
 
     // Return exact verified CheckMateSolver proof entries on non-root nodes
     // (written exclusively with depth == MAX_PLY - 1 and BOUND_EXACT).
-    if (!rootNode && !excludedMove && ttHit && ttData.depth == MAX_PLY - 1
-        && ttData.bound == BOUND_EXACT && is_decisive(ttData.value))
-    {
-        if (PvNode && ttData.move && pos.legal(ttData.move))
+    if constexpr (!PureSearch)
+        if (!rootNode && !excludedMove && ttHit && ttData.depth == MAX_PLY - 1
+            && ttData.bound == BOUND_EXACT && is_decisive(ttData.value))
         {
-            ss->pv->clear();
-            ss->pv->push_back(ttData.move);
+            if (PvNode && ttData.move && pos.legal(ttData.move))
+            {
+                ss->pv->clear();
+                ss->pv->push_back(ttData.move);
+            }
+            return ttData.value;
         }
-        return ttData.value;
-    }
 
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
@@ -2381,7 +2423,7 @@ Value Search::Worker::search(
     else
     {
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : eval_pos(pos);
         ss->staticEval       = eval =
           to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -2505,12 +2547,12 @@ Value Search::Worker::search(
 
     // Step 8. Razoring
     // If eval is really low, skip search entirely and return the qsearch value
-    if (allNode && eval < alpha - 511 * depth && !seekMate && !ss->ccSacPly)
-        return qsearch<NonPV>(pos, ss, alpha, beta);
+    if (allNode && eval < alpha - 511 * depth && !seekMate && (PureSearch || !ss->ccSacPly))
+        return qsearch<NonPV, PureSearch>(pos, ss, alpha, beta);
 
     // Step 9. Futility pruning: child node
     // The depth condition is important for mate finding. It should NOT be tuned.
-    if (!ss->ttPv && !ss->ccSacPly && depth < (seekMate ? 6 : 15) && eval >= beta
+    if (!ss->ttPv && (PureSearch || !ss->ccSacPly) && depth < (seekMate ? 6 : 15) && eval >= beta
         && (!ttData.move || ttCapture) && !is_loss(beta) && !is_win(eval))
     {
         Value futilityMult = std::min(41 + depth * 4, 127);
@@ -2525,7 +2567,7 @@ Value Search::Worker::search(
     }
 
     // Step 10. Null move search with verification search
-    if (cutNode && !ss->ccSacPly
+    if (cutNode && (PureSearch || !ss->ccSacPly)
         && ss->staticEval + 50 * ss->priorNMPFailHigh >= beta - 8 * depth - 51 * improving + 188
         && !excludedMove && pos.major_material(us) && ss->ply >= nmpMinPly && beta >= -2000)
     {
@@ -2538,7 +2580,7 @@ Value Search::Worker::search(
         R -= seekMate * R / 2;
         do_null_move(pos, st, ss);
 
-        Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
+        Value nullValue = -search<NonPV, PureSearch>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
         undo_null_move(pos);
 
@@ -2558,7 +2600,7 @@ Value Search::Worker::search(
             // disabled until ply exceeds nmpMinPly.
             nmpMinPly = ss->ply + 3 * (depth - R) / 4;
 
-            Value v = search<NonPV>(pos, ss, beta - 1, beta, depth - R, false);
+            Value v = search<NonPV, PureSearch>(pos, ss, beta - 1, beta, depth - R, false);
 
             nmpMinPly = 0;
 
@@ -2586,7 +2628,7 @@ Value Search::Worker::search(
     // If we have a good enough capture (or queen promotion) and a reduced search
     // returns a value much above beta, we can (almost) safely prune the previous move.
     probCutBeta = beta + 252 - 66 * improving;
-    if (!ss->ccSacPly && depth >= 3 && beta != VALUE_INFINITE && !is_decisive(beta)
+    if ((PureSearch || !ss->ccSacPly) && depth >= 3 && beta != VALUE_INFINITE && !is_decisive(beta)
         && !(is_valid(ttData.value) && ttData.value < probCutBeta))
     {
         assert(probCutBeta < VALUE_INFINITE && probCutBeta > beta);
@@ -2606,12 +2648,12 @@ Value Search::Worker::search(
 
             do_move(pos, move, st, pos.gives_check(move), capture, *ss);
             // Perform a preliminary qsearch to verify that the move holds
-            value = -qsearch<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
+            value = -qsearch<NonPV, PureSearch>(pos, ss + 1, -probCutBeta, -probCutBeta + 1);
 
             // If the qsearch held, perform the regular search
             if (value >= probCutBeta && probCutDepth > 0)
-                value = -search<NonPV>(pos, ss + 1, -probCutBeta, -probCutBeta + 1, probCutDepth,
-                                       !cutNode);
+                value = -search<NonPV, PureSearch>(pos, ss + 1, -probCutBeta, -probCutBeta + 1,
+                                                   probCutDepth, !cutNode);
 
             undo_move(pos, move);
 
@@ -2649,14 +2691,15 @@ moves_loop:  // When in check, search starts here
     int moveCount = 0;
 
     // Cannon + Knight vs single Rook endgame enhancement (only triggers for CN vs R)
-    const bool cnVsR = pos.count<ROOK>(us) == 0 && pos.count<ROOK>(~us) == 1
+    const bool cnVsR = !PureSearch && pos.count<ROOK>(us) == 0 && pos.count<ROOK>(~us) == 1
                     && pos.count<CANNON>(us) == 1 && pos.count<KNIGHT>(us) == 1
                     && pos.count<CANNON>(~us) == 0 && pos.count<KNIGHT>(~us) == 0;
 
     // Double Cannon vs single Cannon endgame enhancement (analysis mode only)
-    const bool   ccVsC   = analysisMode && pos.count<ROOK>() == 0 && pos.count<KNIGHT>() == 0
-                        && pos.count<CANNON>(us) == 2 && pos.count<CANNON>(~us) == 1;
-    const Square ccThemK = ccVsC ? pos.king_square(~us) : SQ_NONE;
+    const bool   ccVsC   = !PureSearch && analysisMode && pos.count<ROOK>() == 0
+                        && pos.count<KNIGHT>() == 0 && pos.count<CANNON>(us) == 2
+                        && pos.count<CANNON>(~us) == 1;
+    const Square ccThemK = (!PureSearch && ccVsC) ? pos.king_square(~us) : SQ_NONE;
 
     Move cnVsRDeferred[4];
     int  cnVsRDeferredCnt       = 0;
@@ -2666,7 +2709,7 @@ moves_loop:  // When in check, search starts here
     // Avoid_Chasing: lazily snapshot opponent major pieces already attacked by
     // rootColor on the first non-capture move at this node (zero cost when disabled
     // or when the node cuts off on captures).
-    const bool trackChase             = avoidChasing && us == rootColor;
+    const bool trackChase             = !PureSearch && avoidChasing && us == rootColor;
     Bitboard   oppMajorAttackedBefore = 0;
     bool       chasedSnapReady        = false;
 
@@ -2674,7 +2717,13 @@ moves_loop:  // When in check, search starts here
     // or a beta cutoff occurs.
     while (true)
     {
-        if (!searchingCnVsRDeferred)
+        if constexpr (PureSearch)
+        {
+            move = mp.next_move();
+            if (move == Move::none())
+                break;
+        }
+        else if (!searchingCnVsRDeferred)
         {
             move = mp.next_move();
             if (move == Move::none())
@@ -2698,7 +2747,7 @@ moves_loop:  // When in check, search starts here
 
         assert(move.is_ok());
 
-        if (!searchingCnVsRDeferred)
+        if (PureSearch || !searchingCnVsRDeferred)
         {
             if (move == excludedMove)
                 continue;
@@ -2717,16 +2766,17 @@ moves_loop:  // When in check, search starts here
         // In CN vs R endgames, defer trading Cannon/Knight for a defended Rook.
         // Never defer checks; deferred trades are only searched as a fallback
         // if every other legal move loses or no other legal move exists.
-        if (cnVsR && !searchingCnVsRDeferred && !ss->inCheck && !givesCheck
-            && (!rootNode || rootMoves.size() > 1) && capture
-            && type_of(pos.piece_on(move.to_sq())) == ROOK
-            && (type_of(movedPiece) == CANNON || type_of(movedPiece) == KNIGHT)
-            && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
-        {
-            if (cnVsRDeferredCnt < 4)
-                cnVsRDeferred[cnVsRDeferredCnt++] = move;
-            continue;
-        }
+        if constexpr (!PureSearch)
+            if (cnVsR && !searchingCnVsRDeferred && !ss->inCheck && !givesCheck
+                && (!rootNode || rootMoves.size() > 1) && capture
+                && type_of(pos.piece_on(move.to_sq())) == ROOK
+                && (type_of(movedPiece) == CANNON || type_of(movedPiece) == KNIGHT)
+                && (pos.attackers_to(move.to_sq(), pos.pieces() ^ move.from_sq()) & pos.pieces(~us)))
+            {
+                if (cnVsRDeferredCnt < 4)
+                    cnVsRDeferred[cnVsRDeferredCnt++] = move;
+                continue;
+            }
 
         ss->moveCount = ++moveCount;
 
@@ -2754,14 +2804,14 @@ moves_loop:  // When in check, search starts here
         // Step 15. Pruning at shallow depths.
         // Depth conditions are important for mate finding.
         const bool cnVsRKeyPiece =
-          cnVsR
+          !PureSearch && cnVsR
           && (type_of(movedPiece) == KING || type_of(movedPiece) == CANNON
               || type_of(movedPiece) == KNIGHT);
 
         // In CC vs C endgames, exempt a quiet double-cannon-on-king-file sacrifice placed
         // orthogonally adjacent to the enemy king from SEE/futility pruning and LMR.
         const bool ccVsCSac =
-          ccVsC && !capture && type_of(movedPiece) == CANNON
+          !PureSearch && ccVsC && !capture && type_of(movedPiece) == CANNON
           && file_of(move.from_sq()) == file_of(ccThemK)
           && bool(Attacks::PseudoAttacks[KING][ccThemK] & move.to_sq())
           && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 2;
@@ -2770,18 +2820,17 @@ moves_loop:  // When in check, search starts here
         // forms a checking double cannon (the set-up for the sacrifice) is also kept
         // out of LMR / shallow pruning so the follow-up sacrifice line is not missed.
         const bool ccVsCSetup =
-          ccVsC && !capture && givesCheck && type_of(movedPiece) == CANNON
+          !PureSearch && ccVsC && !capture && givesCheck && type_of(movedPiece) == CANNON
           && file_of(move.from_sq()) != file_of(ccThemK)
           && file_of(move.to_sq()) == file_of(ccThemK)
           && popcount(pos.pieces(us, CANNON) & file_bb(ccThemK)) == 1;
-        const bool ccVsCKey = ccVsCSac || ccVsCSetup;
+        const bool ccVsCKey = !PureSearch && (ccVsCSac || ccVsCSetup);
 
         if (!rootNode && pos.major_material(us) && bestValue != -VALUE_INFINITE
-            && !is_loss(bestValue) && !cnVsRKeyPiece
-            && !ccVsCKey && !ss->ccSacPly)
+            && !is_loss(bestValue) && (PureSearch || (!cnVsRKeyPiece && !ccVsCKey && !ss->ccSacPly)))
         {
             // Skip quiet moves if movecount exceeds our threshold
-            if (!ccVsC && moveCount >= (3 + depth * depth) / (2 - improving))
+            if ((PureSearch || !ccVsC) && moveCount >= (3 + depth * depth) / (2 - improving))
                 mp.skip_quiet_moves();
 
             // Reduced depth of the next LMR search
@@ -2863,7 +2912,8 @@ moves_loop:  // When in check, search starts here
             Depth singularDepth = newDepth / 2;
 
             ss->excludedMove = move;
-            value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
+            value = search<NonPV, PureSearch>(pos, ss, singularBeta - 1, singularBeta,
+                                              singularDepth, cutNode);
             ss->excludedMove = Move::none();
 
             if (value < singularBeta)
@@ -2935,31 +2985,37 @@ moves_loop:  // When in check, search starts here
         // opponent major pieces (rook, knight, cannon). Shift child search window
         // by +chasePen so child TT entries remain unpolluted and exact.
         Value chasePen = 0;
-        if (trackChase && !capture) [[unlikely]]
-        {
-            const Bitboard newlyChased =
-              major_attacked_bb(pos, rootColor) & ~oppMajorAttackedBefore;
-            if (newlyChased)
+        if constexpr (!PureSearch)
+            if (trackChase && !capture) [[unlikely]]
             {
-                const int rawPen =
-                  int(Attack::AvoidChasingRook) * popcount(newlyChased & pos.pieces(~rootColor, ROOK))
-                  + int(Attack::AvoidChasingMinor)
-                      * popcount(newlyChased & pos.pieces(~rootColor, KNIGHT, CANNON));
-                chasePen = Value(std::min(rawPen, int(Attack::AvoidChasingMaxPenalty)));
-                if (alpha >= VALUE_MATE_IN_MAX_PLY - 1 - chasePen)
-                    chasePen = 0;
+                const Bitboard newlyChased =
+                  major_attacked_bb(pos, rootColor) & ~oppMajorAttackedBefore;
+                if (newlyChased)
+                {
+                    const int rawPen =
+                      int(Attack::AvoidChasingRook) * popcount(newlyChased & pos.pieces(~rootColor, ROOK))
+                      + int(Attack::AvoidChasingMinor)
+                          * popcount(newlyChased & pos.pieces(~rootColor, KNIGHT, CANNON));
+                    chasePen = Value(std::min(rawPen, int(Attack::AvoidChasingMaxPenalty)));
+                    if (alpha >= VALUE_MATE_IN_MAX_PLY - 1 - chasePen)
+                        chasePen = 0;
+                }
             }
-        }
-        const Value cAlpha = (chasePen && std::abs(alpha) < VALUE_INFINITE && !is_decisive(alpha))
+        const Value cAlpha = (!PureSearch && chasePen && std::abs(alpha) < VALUE_INFINITE
+                              && !is_decisive(alpha))
                                ? std::min<Value>(alpha + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
                                : alpha;
-        const Value cBeta  = (chasePen && std::abs(beta) < VALUE_INFINITE && !is_decisive(beta))
+        const Value cBeta  = (!PureSearch && chasePen && std::abs(beta) < VALUE_INFINITE
+                              && !is_decisive(beta))
                                ? std::min<Value>(beta + chasePen, VALUE_MATE_IN_MAX_PLY - 1)
                                : beta;
         auto apply_chase_penalty = [chasePen](Value v) -> Value {
-            return (chasePen && std::abs(v) < VALUE_INFINITE && !is_decisive(v))
-                     ? std::max<Value>(v - chasePen, -VALUE_MATE_IN_MAX_PLY + 1)
-                     : v;
+            if constexpr (PureSearch)
+                return v;
+            else
+                return (chasePen && std::abs(v) < VALUE_INFINITE && !is_decisive(v))
+                         ? std::max<Value>(v - chasePen, -VALUE_MATE_IN_MAX_PLY + 1)
+                         : v;
         };
 
         // Add extension to new depth
@@ -3009,13 +3065,14 @@ moves_loop:  // When in check, search starts here
             r -= ss->statScore * 956 / 8192;
 
             // In CN vs R endgames, search King/Cannon/Knight maneuvers deeper and reduce Bishop/Advisor shuffles
-            if (cnVsR && !capture)
-            {
-                if (cnVsRKeyPiece)
-                    r -= 2048;
-                else if (type_of(movedPiece) == BISHOP || type_of(movedPiece) == ADVISOR)
-                    r += 1024;
-            }
+            if constexpr (!PureSearch)
+                if (cnVsR && !capture)
+                {
+                    if (cnVsRKeyPiece)
+                        r -= 2048;
+                    else if (type_of(movedPiece) == BISHOP || type_of(movedPiece) == ADVISOR)
+                        r += 1024;
+                }
 
             if (!capture && alpha != -VALUE_INFINITE && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -65, 92);
@@ -3030,14 +3087,16 @@ moves_loop:  // When in check, search starts here
 
             // In CC vs C endgames, do not reduce the double-cannon set-up check or the
             // quiet cannon sacrifice adjacent to the enemy king.
-            if (ccVsCKey)
-                r = 0;
+            if constexpr (!PureSearch)
+                if (ccVsCKey)
+                    r = 0;
         }
 
-        (ss + 1)->ccSacPly = ccVsCSac ? 16 : (ss->ccSacPly ? ss->ccSacPly - 1 : 0);
+        if constexpr (!PureSearch)
+            (ss + 1)->ccSacPly = ccVsCSac ? 16 : (ss->ccSacPly ? ss->ccSacPly - 1 : 0);
 
         // Apply the computed LMR
-        if (depth >= 2 && moveCount > 1 && !ccVsCKey)
+        if (depth >= 2 && moveCount > 1 && (PureSearch || !ccVsCKey))
         {
             // In general we want to cap the LMR depth search at newDepth, but when
             // reduction is negative, we allow this move a limited search extension
@@ -3047,7 +3106,8 @@ moves_loop:  // When in check, search starts here
               std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
 
             ss->reduction = newDepth - d;
-            value = apply_chase_penalty(-search<NonPV>(pos, ss + 1, -(cAlpha + 1), -cAlpha, d, true));
+            value         = apply_chase_penalty(
+              -search<NonPV, PureSearch>(pos, ss + 1, -(cAlpha + 1), -cAlpha, d, true));
             ss->reduction = 0;
 
             // Do a full-depth search when reduced LMR search fails high
@@ -3062,8 +3122,8 @@ moves_loop:  // When in check, search starts here
                 newDepth += doDeeperSearch - doShallowerSearch;
 
                 if (newDepth > d)
-                    value = apply_chase_penalty(
-                      -search<NonPV>(pos, ss + 1, -(cAlpha + 1), -cAlpha, newDepth, !cutNode));
+                    value = apply_chase_penalty(-search<NonPV, PureSearch>(
+                      pos, ss + 1, -(cAlpha + 1), -cAlpha, newDepth, !cutNode));
 
                 // Post LMR continuation history updates
                 update_continuation_histories(ss, movedPiece, move.to_sq(), 1525);
@@ -3071,22 +3131,23 @@ moves_loop:  // When in check, search starts here
         }
 
         // Step 19. Full-depth search when LMR is skipped
-        else if (!PvNode || (moveCount > 1 && !ccVsCKey))
+        else if (!PvNode || (moveCount > 1 && (PureSearch || !ccVsCKey)))
         {
             // Increase reduction if ttMove is not present
             if (!ttData.move)
                 r += 980;
 
             // If expected reduction is high, we reduce search depth here
-            value = apply_chase_penalty(-search<NonPV>(
+            value = apply_chase_penalty(-search<NonPV, PureSearch>(
               pos, ss + 1, -(cAlpha + 1), -cAlpha,
-              ccVsCKey ? newDepth : newDepth - (r > 4075) * (1 + (newDepth > 2)), !cutNode));
+              (!PureSearch && ccVsCKey) ? newDepth : newDepth - (r > 4075) * (1 + (newDepth > 2)),
+              !cutNode));
         }
 
         // Step 20. For PV nodes only, do a full PV search on the first move
         // or after a fail high, otherwise let the parent node fail low with
         // value <= alpha and try another move.
-        if (PvNode && (moveCount == 1 || ccVsCKey || value > alpha))
+        if (PvNode && (moveCount == 1 || (!PureSearch && ccVsCKey) || value > alpha))
         {
             (ss + 1)->pv = &pv;
             (ss + 1)->pv->clear();
@@ -3100,10 +3161,13 @@ moves_loop:  // When in check, search starts here
                         || ttData.depth > 1)))
                 newDepth = std::max(newDepth, 1);
 
-            value = apply_chase_penalty(
-              (ss->ply <= 2 && ccVsCKey)
-                ? -search<PV>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
-                : -search<PV>(pos, ss + 1, -cBeta, -cAlpha, newDepth, false));
+            if constexpr (PureSearch)
+                value = -search<PV, true>(pos, ss + 1, -beta, -alpha, newDepth, false);
+            else
+                value = apply_chase_penalty(
+                  (ss->ply <= 2 && ccVsCKey)
+                    ? -search<PV, false>(pos, ss + 1, -VALUE_INFINITE, VALUE_INFINITE, newDepth, false)
+                    : -search<PV, false>(pos, ss + 1, -cBeta, -cAlpha, newDepth, false));
         }
 
         // Step 21. Undo move
@@ -3249,7 +3313,9 @@ moves_loop:  // When in check, search starts here
     // must be a mate or a stalemate (just a fail low score if we are in a
     // singular extension search).
     if (!moveCount)
-        bestValue = excludedMove ? alpha : attack_shape_win(mated_in(ss->ply), pos, ss->ply);
+        bestValue = excludedMove ? alpha
+                  : PureSearch   ? mated_in(ss->ply)
+                                 : attack_shape_win(mated_in(ss->ply), pos, ss->ply);
 
     // If there is a move that produces search value greater than alpha,
     // we update the stats of searched moves.
@@ -3316,14 +3382,27 @@ moves_loop:  // When in check, search starts here
     // static evaluation is saved as it was before correction history.
     if (!excludedMove && !(rootNode && pvIdx))
     {
-        const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
-        ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply), ss->ttPv,
-                       skipR60Mate          ? BOUND_NONE
-                       : bestValue >= beta  ? BOUND_LOWER
-                       : PvNode && bestMove ? BOUND_EXACT
-                                            : BOUND_UPPER,
-                       moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
-                       unadjustedStaticEval, tt.generation());
+        if constexpr (PureSearch)
+        {
+            ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ss->ttPv,
+                           bestValue >= beta    ? BOUND_LOWER
+                           : PvNode && bestMove ? BOUND_EXACT
+                                                : BOUND_UPPER,
+                           moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
+                           unadjustedStaticEval, tt.generation());
+        }
+        else
+        {
+            const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
+            ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply),
+                           ss->ttPv,
+                           skipR60Mate          ? BOUND_NONE
+                           : bestValue >= beta  ? BOUND_LOWER
+                           : PvNode && bestMove ? BOUND_EXACT
+                                                : BOUND_UPPER,
+                           moveCount != 0 ? depth : std::min(MAX_PLY - 1, depth + 6), bestMove,
+                           unadjustedStaticEval, tt.generation());
+        }
     }
 
     // Adjust correction history if the best move is not a capture and
@@ -3349,7 +3428,7 @@ moves_loop:  // When in check, search starts here
 // To fight this horizon effect, we implement this qsearch of tactical moves.
 // See https://www.chessprogramming.org/Horizon_Effect
 // and https://www.chessprogramming.org/Quiescence_Search
-template<NodeType nodeType>
+template<NodeType nodeType, bool PureSearch>
 Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta) {
 
     static_assert(nodeType != Root);
@@ -3359,6 +3438,14 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     assert(PvNode || (alpha == beta - 1));
 
     assert(ss->ply >= 0 && ss->ply < MAX_PLY + 8);
+
+    auto eval_pos = [&](const Position& p) -> Value {
+        if constexpr (PureSearch)
+            return Eval::evaluate_pure(network[numaAccessToken], p, accumulatorStack,
+                                       refreshTable);
+        else
+            return evaluate(p);
+    };
 
     PVMoves    pv;
     StateInfo& st = searchStates[ss->ply];
@@ -3390,39 +3477,49 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     {
         if (result == VALUE_DRAW && ss->ply == 1 && avoidRepetition && pos.idle_repetition())
             return Attack::AvoidRepetitionValue;
-        return attack_shape_win(result, pos, ss->ply);
+        return PureSearch ? result : attack_shape_win(result, pos, ss->ply);
     }
     if (result != VALUE_NONE)
     {
         assert(result != VALUE_DRAW);
 
-        const Color drawWinner =
-          (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
-           || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
-            ? BLACK
-          : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
-             || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
-            ? WHITE
-            : COLOR_NB;
-
-        // 2 fold result is mate for us, the only chance for the opponent is to get a draw
-        // We can guarantee to get at least a draw score during searching for that line
-        if (result > VALUE_DRAW)
+        if constexpr (PureSearch)
         {
-            if (drawWinner != ~pos.side_to_move())
+            if (result > VALUE_DRAW)
                 alpha = std::max(alpha, VALUE_DRAW);
+            else
+                beta = std::min(beta, VALUE_DRAW);
         }
-        // 2 fold result is mated for us, the only chance for us is to get a draw
-        // We can guarantee to get no more than a draw score during searching for that line
-        else if (drawWinner != pos.side_to_move())
-            beta = std::min(beta, VALUE_DRAW);
+        else
+        {
+            const Color drawWinner =
+              (RuleConfig::drawRule == RuleConfig::DrawRule::BLACK_WIN
+               || RuleConfig::drawRule == RuleConfig::DrawRule::REP_BLACK_WIN)
+                ? BLACK
+              : (RuleConfig::drawRule == RuleConfig::DrawRule::RED_WIN
+                 || RuleConfig::drawRule == RuleConfig::DrawRule::REP_RED_WIN)
+                ? WHITE
+                : COLOR_NB;
+
+            // 2 fold result is mate for us, the only chance for the opponent is to get a draw
+            // We can guarantee to get at least a draw score during searching for that line
+            if (result > VALUE_DRAW)
+            {
+                if (drawWinner != ~pos.side_to_move())
+                    alpha = std::max(alpha, VALUE_DRAW);
+            }
+            // 2 fold result is mated for us, the only chance for us is to get a draw
+            // We can guarantee to get no more than a draw score during searching for that line
+            else if (drawWinner != pos.side_to_move())
+                beta = std::min(beta, VALUE_DRAW);
+        }
 
         if (alpha >= beta)
             return alpha;
     }
 
     if (ss->ply >= MAX_PLY)
-        return !ss->inCheck ? evaluate(pos) : VALUE_DRAW;
+        return !ss->inCheck ? eval_pos(pos) : VALUE_DRAW;
 
     assert(0 <= ss->ply && ss->ply < MAX_PLY);
 
@@ -3436,16 +3533,17 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     ttData.value = value_from_tt(ttData.value, ss->ply, pos.rule60_count());
 
     // Return exact verified CheckMateSolver proof entries in qsearch too.
-    if (ttHit && ttData.depth == MAX_PLY - 1 && ttData.bound == BOUND_EXACT
-        && is_decisive(ttData.value))
-    {
-        if (PvNode && ttData.move && pos.legal(ttData.move))
+    if constexpr (!PureSearch)
+        if (ttHit && ttData.depth == MAX_PLY - 1 && ttData.bound == BOUND_EXACT
+            && is_decisive(ttData.value))
         {
-            ss->pv->clear();
-            ss->pv->push_back(ttData.move);
+            if (PvNode && ttData.move && pos.legal(ttData.move))
+            {
+                ss->pv->clear();
+                ss->pv->push_back(ttData.move);
+            }
+            return ttData.value;
         }
-        return ttData.value;
-    }
 
     // At non-PV nodes we check for an early TT cutoff
     if (!PvNode && ttData.depth >= DEPTH_QS && is_valid(ttData.value)
@@ -3461,7 +3559,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         const auto correctionValue = correction_value(*this, pos, ss);
 
         // Never assume anything about values stored in TT
-        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : evaluate(pos);
+        unadjustedStaticEval = is_valid(ttData.eval) ? ttData.eval : eval_pos(pos);
         ss->staticEval = bestValue =
           to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -3549,7 +3647,7 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
         // Step 7. Make and search the move
         do_move(pos, move, st, givesCheck, capture, *ss);
 
-        value = -qsearch<nodeType>(pos, ss + 1, -beta, -alpha);
+        value = -qsearch<nodeType, PureSearch>(pos, ss + 1, -beta, -alpha);
         undo_move(pos, move);
 
         assert(value > -VALUE_INFINITE && value < VALUE_INFINITE);
@@ -3581,7 +3679,8 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
     if (!moveCount && (ss->inCheck || !MoveList<QUIETS>(pos).size()))
     {
         assert(!MoveList<ALL>(pos).size());
-        return attack_shape_win(mated_in(ss->ply), pos, ss->ply);  // Plies to mate from the root
+        return PureSearch ? mated_in(ss->ply)
+                          : attack_shape_win(mated_in(ss->ply), pos, ss->ply);
     }
 
     if (!is_decisive(bestValue) && bestValue > beta)
@@ -3589,10 +3688,20 @@ Value Search::Worker::qsearch(Position& pos, Stack* ss, Value alpha, Value beta)
 
     // Step 10. Save gathered info in transposition table. The static evaluation
     // is saved as it was before adjustment by correction history.
-    const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
-    ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply), ttData.is_pv,
-                   skipR60Mate ? BOUND_NONE : (bestValue >= beta ? BOUND_LOWER : BOUND_UPPER),
-                   DEPTH_QS, bestMove, unadjustedStaticEval, tt.generation());
+    if constexpr (PureSearch)
+    {
+        ttWriter.write(posKey, value_to_tt(bestValue, ss->ply), ttData.is_pv,
+                       bestValue >= beta ? BOUND_LOWER : BOUND_UPPER, DEPTH_QS, bestMove,
+                       unadjustedStaticEval, tt.generation());
+    }
+    else
+    {
+        const bool skipR60Mate = is_r60_draw_rule_mate(bestValue, ss->ply, pos.rule60_count());
+        ttWriter.write(posKey, skipR60Mate ? VALUE_NONE : value_to_tt(bestValue, ss->ply),
+                       ttData.is_pv,
+                       skipR60Mate ? BOUND_NONE : (bestValue >= beta ? BOUND_LOWER : BOUND_UPPER),
+                       DEPTH_QS, bestMove, unadjustedStaticEval, tt.generation());
+    }
 
     // The search is now complete
     assert(-VALUE_INFINITE < bestValue && bestValue < VALUE_INFINITE);

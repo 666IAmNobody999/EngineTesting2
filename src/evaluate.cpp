@@ -76,6 +76,27 @@ Value Eval::evaluate(const Eval::NNUE::Network&     network,
     return scale_evaluation(nnue, pos);
 }
 
+Value Eval::evaluate_pure(const Eval::NNUE::Network&     network,
+                          const Position&                pos,
+                          Eval::NNUE::AccumulatorStack&  accumulators,
+                          Eval::NNUE::AccumulatorCaches& caches) {
+
+    assert(!pos.checkers());
+    int v = network.evaluate(pos, accumulators, caches);
+
+    // Scale the evaluation by total material
+    int material = PawnValue * pos.count<PAWN>() + AdvisorValue * pos.count<ADVISOR>()
+                 + BishopValue * pos.count<BISHOP>() + pos.major_material();
+    v += i64(material) * v / 80030;
+
+    if (RuleConfig::rule60EvalDiv == 244 && RuleConfig::rule60KeyCap >= 120) [[likely]]
+        v -= v * pos.rule60_count() / 244;
+    else if (const int r60 = std::min(pos.rule60_count(), RuleConfig::rule60KeyCap))
+        v -= v * r60 / RuleConfig::rule60EvalDiv;
+
+    return std::clamp(v, VALUE_MATED_IN_MAX_PLY + 1, VALUE_MATE_IN_MAX_PLY - 1);
+}
+
 Value Eval::evaluate_stripped(const Eval::NNUE::Network& network,
                               const Position&            pos,
                               Bitboard                   stripMask) {
