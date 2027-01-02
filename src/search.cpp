@@ -2490,7 +2490,9 @@ Value Search::Worker::search(
                     && !is_decisive(ttData.value))
                 {
                     Key nextPosKey;
-                    if (!pos.iron_pawn_active())
+                    if constexpr (PureSearch)
+                        nextPosKey = pos.key_after(ttData.move);
+                    else if (!pos.iron_pawn_active())
                         nextPosKey = pos.key_after(ttData.move);
                     else
                     {

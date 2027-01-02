@@ -436,8 +436,13 @@ class Position {
 
     Dirties scratchDirties;
 
-    alignas(64) StateInfo stateInfos[MAX_HIST];
-    SkyStateInfo          skyStates[MAX_HIST];
+    alignas(64) StateInfo                       stateInfos[MAX_HIST];
+    mutable std::unique_ptr<SkyStateInfo[]>     skyStates;
+
+    void ensure_sky_states() const {
+        if (!skyStates) [[unlikely]]
+            skyStates = std::make_unique<SkyStateInfo[]>(MAX_HIST);
+    }
 };
 
 std::ostream& operator<<(std::ostream& os, const Position& pos);
@@ -590,10 +595,10 @@ inline Key Position::adjust_key60(Key k) const {
     constexpr int R60KeyStart = 14;  // 起點：計數到呢個值先開始分桶
     constexpr int R60KeyWidth = 8;   // 桶寬：每隔幾多 ply 換一個 key 鹽
 
+    if (st->rule60 < (R60KeyStart - AfterMove))
+        return k;
     const int r = std::min(st->rule60, RuleConfig::rule60KeyCap);
-    return r < (R60KeyStart - AfterMove)
-           ? k
-           : k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth) << 1;
+    return k ^ make_key((r - (R60KeyStart - AfterMove)) / R60KeyWidth) << 1;
 }
 
 inline Key Position::pawn_key() const { return st->pawnKey ^ sideToMove; }
@@ -737,6 +742,24 @@ inline void Position::capture_piece(Square from, Square to, DirtyThreats* const 
     put_piece(pc, to);
     update_piece_threats<true, false>(pc, to, dts);
 #endif
+}
+
+inline void Position::do_move(Move                                       m,
+                              bool                                       givesCheck,
+                              Dirties&                                   dirties,
+                              [[maybe_unused]] const TranspositionTable* tt,
+                              const SharedHistories*                     history) {
+    if (RuleConfig::uses_sky_state())
+        do_move_impl<true>(m, givesCheck, dirties, history);
+    else
+        do_move_impl<false>(m, givesCheck, dirties, history);
+}
+
+inline void Position::undo_move(Move m) {
+    if (RuleConfig::uses_sky_state())
+        undo_move_impl<true>(m);
+    else
+        undo_move_impl<false>(m);
 }
 
 inline void Position::do_move(Move m, const TranspositionTable* tt) {

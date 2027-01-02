@@ -82,8 +82,8 @@ endif
 PREFIX = /usr/local
 BINDIR = $(PREFIX)/bin
 
-### Built-in benchmark for pgo-builds
-PGOBENCH = $(RUN_PREFIX) ./$(EXE) bench
+### Built-in benchmark for pgo-builds (profile both default SkyRule and AsianRule in one process)
+PGOBENCH = printf 'bench\nsetoption name Repetition Rule value AsianRule\nbench 16 1 12\nquit\n' | $(RUN_PREFIX) ./$(EXE)
 
 ### Source and object files
 SRCS = $(shell find -L . \( -path './universal' -o -path './temp_builds' \) -prune -o \( -name '*.cpp' -o -name '*.S' \) -print | sed 's|^\./||')

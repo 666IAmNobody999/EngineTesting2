@@ -258,7 +258,11 @@ std::optional<PositionSetError> Position::set(const string& fenStr) {
 
     std::memset(reinterpret_cast<char*>(this), 0, offsetof(Position, stateInfos));
     std::memset(&stateInfos[0], 0, sizeof(StateInfo));
-    std::memset(&skyStates[0], 0, sizeof(SkyStateInfo));
+    if (RuleConfig::uses_sky_state())
+    {
+        ensure_sky_states();
+        std::memset(&skyStates[0], 0, sizeof(SkyStateInfo));
+    }
     stateIdx  = 0;
     histDepth = 0;
     st        = &stateInfos[0];
@@ -443,7 +447,11 @@ void Position::copy_state_infos(const Position& other) {
     st        = &stateInfos[stateIdx];
     if (RuleConfig::uses_sky_state())
     {
-        std::memcpy(skyStates, other.skyStates, sizeof(skyStates));
+        ensure_sky_states();
+        if (other.skyStates)
+            std::memcpy(skyStates.get(), other.skyStates.get(), sizeof(SkyStateInfo) * MAX_HIST);
+        else
+            std::memset(skyStates.get(), 0, sizeof(SkyStateInfo) * MAX_HIST);
         std::memcpy(idBoard, other.idBoard, sizeof(idBoard));
     }
 }
@@ -477,11 +485,15 @@ void Position::set_state() const {
     st->majorMaterial[WHITE] = st->majorMaterial[BLACK] = VALUE_ZERO;
     st->checkersBB = checkers_to(~sideToMove, king_square(sideToMove));
     st->move       = Move::none();
-    SkyStateInfo* sky = const_cast<SkyStateInfo*>(&skyStates[stateIdx]);
-    sky->skyCapturedId = 0;
-    sky->skyCheckRun   = 0;
-    sky->skyMaybeRun   = 0;
-    sky_invalidate(sky);
+    if (RuleConfig::uses_sky_state())
+    {
+        ensure_sky_states();
+        SkyStateInfo* sky  = &skyStates[stateIdx];
+        sky->skyCapturedId = 0;
+        sky->skyCheckRun   = 0;
+        sky->skyMaybeRun   = 0;
+        sky_invalidate(sky);
+    }
 
     clear_extra_bitboards();
 
@@ -884,7 +896,10 @@ void Position::do_move_impl(Move                   m,
     std::memcpy(st, previousSt, offsetof(StateInfo, key));
     st->move = m;
     if constexpr (SkyState)
+    {
+        ensure_sky_states();
         sky_invalidate(&skyStates[stateIdx]);
+    }
 
     // Increment ply counters. Clamp to 10 checks for each side in rule 60
     // (20 for QiZheRule: the counters then start at -10, see RuleConfig::check_base()).
@@ -897,7 +912,8 @@ void Position::do_move_impl(Move                   m,
         else
             ++st->rule60;
     }
-    ++st->pliesFromNull;
+    if constexpr (SkyState)
+        ++st->pliesFromNull;
     st->repWindow = u16(std::min<int>(st->repWindow + 1, MAX_HIST - MAX_PLY - 10 - 1));
 
     auto& dts = dirties.dirtyThreats;
@@ -1044,16 +1060,8 @@ void Position::do_move_impl(Move                   m,
 }
 
 
-void Position::do_move(Move                                       m,
-                       bool                                       givesCheck,
-                       Dirties&                                   dirties,
-                       [[maybe_unused]] const TranspositionTable* tt,
-                       const SharedHistories*                     history) {
-    if (RuleConfig::uses_sky_state())
-        do_move_impl<true>(m, givesCheck, dirties, history);
-    else
-        do_move_impl<false>(m, givesCheck, dirties, history);
-}
+template void Position::do_move_impl<false>(Move, bool, Dirties&, const SharedHistories*);
+template void Position::do_move_impl<true>(Move, bool, Dirties&, const SharedHistories*);
 
 
 // Unmakes a move. When it returns, the position should
@@ -1075,7 +1083,7 @@ void Position::undo_move_impl(Move m) {
     if constexpr (SkyState)
     {
         idBoard[from] = idBoard[to];
-        idBoard[to]   = skyStates[stateIdx].skyCapturedId;
+        idBoard[to]   = skyStates ? skyStates[stateIdx].skyCapturedId : u8(0);
     }
 
     move_piece(to, from);  // Put the piece back at the source square
@@ -1096,12 +1104,8 @@ void Position::undo_move_impl(Move m) {
     assert(pos_is_ok());
 }
 
-void Position::undo_move(Move m) {
-    if (RuleConfig::uses_sky_state())
-        undo_move_impl<true>(m);
-    else
-        undo_move_impl<false>(m);
-}
+template void Position::undo_move_impl<false>(Move);
+template void Position::undo_move_impl<true>(Move);
 
 #ifdef USE_AVX2
 
@@ -1647,13 +1651,14 @@ void Position::do_null_move() {
 
     st->key ^= Zobrist::side;
 
-    st->pliesFromNull = 0;
     st->repWindow     = 0;
     st->repetition    = 0;
 
     st->capturedPiece = NO_PIECE;
     if (RuleConfig::uses_sky_state())
     {
+        st->pliesFromNull = 0;
+        ensure_sky_states();
         SkyStateInfo& sky = skyStates[stateIdx];
         sky.skyCapturedId = 0;
         sky.skyCheckRun   = 0;

@@ -305,7 +305,7 @@ std::vector<std::string> collect_rule_bans(Position&                       pos,
     std::vector<std::string> bans = explicitBans;
 
     // Only check local repetition/foul bans when there is prior move history.
-    if (pos.state()->pliesFromNull >= 2 || pos.rule60_count() >= 2)
+    if (pos.state()->repWindow >= 2 || pos.rule60_count() >= 2)
     {
         for (const auto& m : MoveList<ALL>(pos))
         {
